@@ -415,5 +415,7 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     PULSE_SCHEMA, PULSE_INSTRUCTIONS, money, signedPct, pulseFacts, pulseRequest, readAiSummary,
     aiCostUsd, checkNumbers, fallbackSummary, renderPulseEmail, tidy,
+    // shared with weekly.js (in n8n the two files are pasted into one Code node)
+    signedPts, plainPct, count, dayParts, dayLabel, shortDay, spanLabel, esc, COLORS, table, section, MONTHS,
   };
 }

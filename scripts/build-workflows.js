@@ -62,7 +62,7 @@ function builder(wf) {
     sendBody: true,
     specifyBody: 'json',
     jsonBody: '={{ JSON.stringify($json.body) }}',
-    options: { timeout: 90000 },
+    options: { timeout: 120000 },
   }, { onError: 'continueErrorOutput', ...extra }); // no retryOnFail: n8n would repeat even successful calls
 
   const ifTrue = (name, position, left) => node(name, 'n8n-nodes-base.if', 2.2, position, {
@@ -80,16 +80,18 @@ function builder(wf) {
 const link = (...names) => ({ main: [names.map((n) => ({ node: n, type: 'main', index: 0 }))] });
 const branch = (...outputs) => ({ main: outputs.map((out) => out.map((n) => ({ node: n, type: 'main', index: 0 }))) });
 
-// ---------------------------------------------------------------- daily pulse
+// ---------------------------------------------------------------- shared report pieces
 
 const PULSE_NAME = `${PREFIX} Daily pulse`;
 const PULSE_WEBHOOK = 'shelf-daily-pulse';
+const WEEKLY_NAME = `${PREFIX} Weekly report`;
+const WEEKLY_WEBHOOK = 'shelf-weekly-report';
 
-function configCode(env) {
+function configCode(env, reasoningEffort) {
   const settings = {
     supabase_url: env.SUPABASE_URL.replace(/\/+$/, ''),
     sheet_id: env.CONFIG_SHEET_ID,
-    reasoning_effort: 'low',
+    reasoning_effort: reasoningEffort,
     prices: MODEL_PRICES,
     demo: true,
   };
@@ -100,31 +102,14 @@ const manual = trigger.body !== undefined; // the "Run now" webhook has a body; 
 return [{ json: { ...${JSON.stringify(settings, null, 2)}, manual, request: manual ? (trigger.body || {}) : {} } }];`;
 }
 
-const DECIDE_CODE = `${LIB('settings.js')}
-// Is a daily pulse due, for which store day, and is the data in yet?
-const config = $('Config').first().json;
-const clock = $('Store clock').first().json;
-const { settings, warnings } = parseSettings($('Read settings').first().json.values || []);
-
-const minusDays = (iso, n) => new Date(Date.parse(iso + 'T00:00:00Z') - n * 86400000).toISOString().slice(0, 10);
-const requested = config.request.day;
-const reportDay = config.manual && /^\\d{4}-\\d{2}-\\d{2}$/.test(requested || '') ? requested : minusDays(clock.local_date, 1);
-
-const due = config.manual || (settings.daily_pulse && clock.local_hour >= settings.daily_pulse_hour);
-const fresh = Boolean(clock.data_through) && clock.data_through >= reportDay;
-
-return [{ json: { due, manual: config.manual, report_day: reportDay, fresh, settings, warnings, clock } }];`;
-
-const BUILD_REQUEST_CODE = `${LIB('pulse.js')}
-// The facts the AI sees (formatted, every number already calculated) and the request.
-const d = $('Decide').first().json;
-const data = $input.first().json;
-const facts = pulseFacts(data, d.settings);
-return [{ json: { facts, data, body: pulseRequest(facts, d.settings.model_daily, $('Config').first().json.reasoning_effort) } }];`;
-
-const CHECK_SUMMARY_CODE = `${LIB('pulse.js')}
-// Use the AI summary only if every number in it is one it was given; otherwise
-// fall back to a summary written by code. Either way the email goes out.
+/**
+ * Use the AI write-up only if every number in it is one it was given; otherwise
+ * fall back to one written by code. Either way the email goes out.
+ */
+function checkCode({ libs, read, check, fallback, modelKey }) {
+  return `${libs.map(LIB).join('\n')}
+// Use the AI write-up only if every number in it is one it was given; otherwise
+// fall back to one written by code. Either way the email goes out.
 const config = $('Config').first().json;
 const d = $('Decide').first().json;
 const { facts } = $('Build AI request').first().json;
@@ -135,8 +120,8 @@ let reason = null;
 let unknown = [];
 if (response && response.output) {
   try {
-    const ai = readAiSummary(response);
-    const check = checkNumbers(ai, facts);
+    const ai = ${read}(response);
+    const check = ${check}(ai, facts);
     if (check.ok) summary = ai;
     else { reason = 'numbers_not_in_data'; unknown = check.unknown; }
   } catch (err) {
@@ -146,23 +131,26 @@ if (response && response.output) {
   reason = 'ai_call_failed: ' + String((response && response.error && (response.error.message || response.error)) || 'no response').slice(0, 200);
 }
 
-const model = d.settings.model_daily;
+const model = d.settings.${modelKey};
 return [{ json: {
-  summary: summary || fallbackSummary(facts),
+  summary: summary || ${fallback}(facts),
   source: summary ? 'ai' : 'fallback',
   fallback_reason: reason,
   unknown_numbers: unknown,
   model,
   ai_cost_usd: response && response.usage ? aiCostUsd(response.usage, config.prices[model]) : null,
 } }];`;
+}
 
-const BUILD_EMAIL_CODE = `${LIB('pulse.js')}
+/** Render the email (render is code that sets \`email\`), then wrap it for the Gmail API. */
+function emailCode({ libs, render }) {
+  return `${libs.map(LIB).join('\n')}
 // Render the email and wrap it for the Gmail API (HTML with a plain-text part).
 const config = $('Config').first().json;
 const d = $('Decide').first().json;
 const { facts, data } = $('Build AI request').first().json;
 const s = $input.first().json;
-const email = renderPulseEmail(facts, s.summary, { source: s.source, data_through: data.store.data_through, demo: config.demo });
+${render}
 
 const to = d.settings.recipients;
 const b64 = (x) => Buffer.from(x, 'utf8').toString('base64');
@@ -197,9 +185,15 @@ return [{ json: {
     unknown_numbers: s.unknown_numbers, model: s.model, ai_cost_usd: s.ai_cost_usd, settings_warnings: d.warnings,
   },
 } }];`;
+}
 
-function buildPulseWorkflow(env) {
-  const b = builder('daily-pulse');
+/**
+ * The shape every scheduled report shares:
+ * trigger -> config -> settings -> store clock -> due? -> claim -> data in? -> data
+ * -> AI request -> AI -> check -> email -> send -> record the run.
+ */
+function buildReportWorkflow(env, spec) {
+  const b = builder(spec.slug);
   const x = (col) => col * 240;
   const y = 300;
   const low = 520;
@@ -207,12 +201,12 @@ function buildPulseWorkflow(env) {
 
   const nodes = [
     b.node('Every hour', 'n8n-nodes-base.scheduleTrigger', 1.2, [x(0), y - 110], {
-      rule: { interval: [{ field: 'cronExpression', expression: '5 * * * *' }] },
+      rule: { interval: [{ field: 'cronExpression', expression: spec.cron }] },
     }),
     b.node('Run now', 'n8n-nodes-base.webhook', 2, [x(0), y + 110], {
-      httpMethod: 'POST', path: PULSE_WEBHOOK, authentication: 'headerAuth', responseMode: 'onReceived', options: {},
-    }, { webhookId: nodeId('daily-pulse', 'webhook') }),
-    b.code('Config', [x(1), y], configCode(env)),
+      httpMethod: 'POST', path: spec.webhook, authentication: 'headerAuth', responseMode: 'onReceived', options: {},
+    }, { webhookId: nodeId(spec.slug, 'webhook') }),
+    b.code('Config', [x(1), y], configCode(env, spec.reasoningEffort)),
     b.node('Read settings', 'n8n-nodes-base.httpRequest', 4.2, [x(2), y], {
       method: 'GET',
       url: "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $('Config').first().json.sheet_id + '/values/Settings!A2:B50' }}",
@@ -221,20 +215,19 @@ function buildPulseWorkflow(env) {
       options: {},
     }),
     b.rpc('Store clock', [x(3), y], 'store_clock', '={{ JSON.stringify({}) }}'),
-    b.code('Decide', [x(4), y], DECIDE_CODE),
+    b.code('Decide', [x(4), y], spec.decideCode),
     b.ifTrue('Due?', [x(5), y], '={{ $json.due }}'),
     b.rpc('Claim run', [x(6), y], 'claim_report_run',
-      "={{ JSON.stringify({ p_kind: 'daily_pulse', p_report_date: $('Decide').first().json.report_day, p_manual: $('Decide').first().json.manual }) }}"),
+      `={{ JSON.stringify({ p_kind: '${spec.kind}', p_report_date: $('Decide').first().json.report_date, p_manual: $('Decide').first().json.manual }) }}`),
     b.ifTrue('Claimed?', [x(7), y], '={{ $json.claimed }}'),
     b.ifTrue('Data in?', [x(8), y], "={{ $('Decide').first().json.fresh }}"),
     b.rpc('Mark held', [x(9), low], 'finish_report_run',
       `={{ JSON.stringify({ p_run_id: ${runId}, p_status: 'held', p_detail: { reason: 'data not in yet', data_through: $('Decide').first().json.clock.data_through } }) }}`),
-    b.rpc('Get pulse data', [x(9), y], 'daily_pulse',
-      "={{ JSON.stringify({ p_day: $('Decide').first().json.report_day, p_low_stock_days: $('Decide').first().json.settings.low_stock_days }) }}"),
-    b.code('Build AI request', [x(10), y], BUILD_REQUEST_CODE),
+    b.rpc(spec.dataNode, [x(9), y], spec.dataFn, spec.dataBody),
+    b.code('Build AI request', [x(10), y], spec.requestCode),
     b.openai('Write summary', [x(11), y]),
-    b.code('Check summary', [x(12), y], CHECK_SUMMARY_CODE),
-    b.code('Build email', [x(13), y], BUILD_EMAIL_CODE),
+    b.code('Check summary', [x(12), y], spec.checkCode),
+    b.code('Build email', [x(13), y], spec.emailCode),
     b.ifTrue('Has recipients?', [x(14), y], '={{ $json.can_send }}'),
     b.node('Send email', 'n8n-nodes-base.httpRequest', 4.2, [x(15), y], {
       method: 'POST',
@@ -262,17 +255,114 @@ function buildPulseWorkflow(env) {
     'Due?': branch(['Claim run'], []),
     'Claim run': link('Claimed?'),
     'Claimed?': branch(['Data in?'], []),
-    'Data in?': branch(['Get pulse data'], ['Mark held']),
-    'Get pulse data': link('Build AI request'),
+    'Data in?': branch([spec.dataNode], ['Mark held']),
+    [spec.dataNode]: link('Build AI request'),
     'Build AI request': link('Write summary'),
-    'Write summary': branch(['Check summary'], ['Check summary']), // an AI failure still sends, with the fallback summary
+    'Write summary': branch(['Check summary'], ['Check summary']), // an AI failure still sends, with the code-written summary
     'Check summary': link('Build email'),
     'Build email': link('Has recipients?'),
     'Has recipients?': branch(['Send email'], ['Mark failed']),
     'Send email': branch(['Mark sent'], ['Mark failed']),
   };
 
-  return { name: PULSE_NAME, nodes, connections, settings: { executionOrder: 'v1' } };
+  return { name: spec.name, nodes, connections, settings: { executionOrder: 'v1' } };
+}
+
+// ---------------------------------------------------------------- daily pulse
+
+const PULSE_DECIDE_CODE = `${LIB('settings.js')}
+// Is a daily pulse due, for which store day, and is the data in yet?
+const config = $('Config').first().json;
+const clock = $('Store clock').first().json;
+const { settings, warnings } = parseSettings($('Read settings').first().json.values || []);
+
+const minusDays = (iso, n) => new Date(Date.parse(iso + 'T00:00:00Z') - n * 86400000).toISOString().slice(0, 10);
+const requested = config.request.day;
+const reportDay = config.manual && /^\\d{4}-\\d{2}-\\d{2}$/.test(requested || '') ? requested : minusDays(clock.local_date, 1);
+
+const due = config.manual || (settings.daily_pulse && clock.local_hour >= settings.daily_pulse_hour);
+const fresh = Boolean(clock.data_through) && clock.data_through >= reportDay;
+
+return [{ json: { due, manual: config.manual, report_day: reportDay, report_date: reportDay, fresh, settings, warnings, clock } }];`;
+
+const PULSE_REQUEST_CODE = `${LIB('pulse.js')}
+// The facts the AI sees (formatted, every number already calculated) and the request.
+const d = $('Decide').first().json;
+const data = $input.first().json;
+const facts = pulseFacts(data, d.settings);
+return [{ json: { facts, data, body: pulseRequest(facts, d.settings.model_daily, $('Config').first().json.reasoning_effort) } }];`;
+
+function buildPulseWorkflow(env) {
+  return buildReportWorkflow(env, {
+    slug: 'daily-pulse',
+    name: PULSE_NAME,
+    webhook: PULSE_WEBHOOK,
+    cron: '5 * * * *',
+    kind: 'daily_pulse',
+    reasoningEffort: 'low',
+    decideCode: PULSE_DECIDE_CODE,
+    dataNode: 'Get pulse data',
+    dataFn: 'daily_pulse',
+    dataBody: "={{ JSON.stringify({ p_day: $('Decide').first().json.report_day, p_low_stock_days: $('Decide').first().json.settings.low_stock_days }) }}",
+    requestCode: PULSE_REQUEST_CODE,
+    checkCode: checkCode({ libs: ['pulse.js'], read: 'readAiSummary', check: 'checkNumbers', fallback: 'fallbackSummary', modelKey: 'model_daily' }),
+    emailCode: emailCode({
+      libs: ['pulse.js'],
+      render: "const email = renderPulseEmail(facts, s.summary, { source: s.source, data_through: data.store.data_through, demo: config.demo });",
+    }),
+  });
+}
+
+// ---------------------------------------------------------------- weekly report
+
+const WEEKLY_DECIDE_CODE = `${LIB('settings.js')}
+// Is a weekly report due, for which week, and is the data in yet?
+const config = $('Config').first().json;
+const clock = $('Store clock').first().json;
+const { settings, warnings } = parseSettings($('Read settings').first().json.values || []);
+
+const addDays = (iso, n) => new Date(Date.parse(iso + 'T00:00:00Z') + n * 86400000).toISOString().slice(0, 10);
+// The latest report day on or before today (store time); the report covers the 7 days before it.
+const daysSince = (clock.iso_weekday - settings.weekly_report_iso_weekday + 7) % 7;
+const reportDay = addDays(clock.local_date, -daysSince);
+const requested = config.request.week_start;
+const weekStart = config.manual && /^\\d{4}-\\d{2}-\\d{2}$/.test(requested || '') ? requested : addDays(reportDay, -7);
+const weekEnd = addDays(weekStart, 6);
+
+// From the report hour on the report day; if the data is late, it keeps trying for up to 2 more days.
+const due = config.manual || (settings.weekly_report && daysSince <= 2
+  && (daysSince > 0 || clock.local_hour >= settings.weekly_report_hour));
+const fresh = Boolean(clock.data_through) && clock.data_through >= weekEnd;
+
+return [{ json: { due, manual: config.manual, week_start: weekStart, week_end: weekEnd, report_date: weekStart, fresh, settings, warnings, clock } }];`;
+
+const WEEKLY_REQUEST_CODE = `${LIB('pulse.js')}
+${LIB('weekly.js')}
+// The facts the AI sees (formatted, every number already calculated) and the request.
+const d = $('Decide').first().json;
+const data = $input.first().json;
+const facts = weeklyFacts(data, d.settings);
+return [{ json: { facts, data, body: weeklyRequest(facts, d.settings.model_weekly, $('Config').first().json.reasoning_effort) } }];`;
+
+function buildWeeklyWorkflow(env) {
+  return buildReportWorkflow(env, {
+    slug: 'weekly-report',
+    name: WEEKLY_NAME,
+    webhook: WEEKLY_WEBHOOK,
+    cron: '10 * * * *',
+    kind: 'weekly_report',
+    reasoningEffort: 'medium',
+    decideCode: WEEKLY_DECIDE_CODE,
+    dataNode: 'Get report data',
+    dataFn: 'weekly_report',
+    dataBody: "={{ JSON.stringify({ p_week_start: $('Decide').first().json.week_start, p_low_stock_days: $('Decide').first().json.settings.low_stock_days }) }}",
+    requestCode: WEEKLY_REQUEST_CODE,
+    checkCode: checkCode({ libs: ['pulse.js', 'weekly.js'], read: 'readWeeklySummary', check: 'checkWeeklyNumbers', fallback: 'weeklyFallback', modelKey: 'model_weekly' }),
+    emailCode: emailCode({
+      libs: ['pulse.js', 'weekly.js'],
+      render: "const email = renderWeeklyEmail(data, facts, s.summary, { source: s.source, data_through: data.store.data_through, demo: config.demo });",
+    }),
+  });
 }
 
 // ---------------------------------------------------------------- deploy
@@ -355,18 +445,24 @@ async function main() {
   requireEnv(env, ['SUPABASE_URL', 'CONFIG_SHEET_ID']);
   const doDeploy = process.argv.includes('--deploy');
   const activate = process.argv.includes('--activate');
+  const only = (process.argv.find((a) => a.startsWith('--only=')) || '').slice('--only='.length);
 
-  const built = [[buildPulseWorkflow(env), path.join(OUT_DIR, 'daily-pulse.json')]];
-  for (const [wf, file] of built) writePublicCopy(env, wf, file);
+  const built = [
+    ['daily-pulse', buildPulseWorkflow(env)],
+    ['weekly-report', buildWeeklyWorkflow(env)],
+  ].filter(([slug]) => !only || only.split(',').includes(slug));
+  for (const [slug, wf] of built) writePublicCopy(env, wf, path.join(OUT_DIR, `${slug}.json`));
   if (doDeploy) {
     requireEnv(env, ['N8N_BASE_URL', 'N8N_API_KEY', 'N8N_CRED_SUPABASE', 'N8N_CRED_OPENAI', 'N8N_CRED_GMAIL', 'N8N_CRED_SHEETS', 'SHELF_WEBHOOK_SECRET']);
-    await deploy(env, built.map(([wf]) => wf), activate);
+    await deploy(env, built.map(([, wf]) => wf), activate);
   }
 }
 
-main().catch((err) => {
-  console.error(err.message);
-  process.exitCode = 1;
-});
+if (require.main === module) {
+  main().catch((err) => {
+    console.error(err.message);
+    process.exitCode = 1;
+  });
+}
 
-module.exports = { PULSE_WEBHOOK };
+module.exports = { PULSE_WEBHOOK, WEEKLY_WEBHOOK };

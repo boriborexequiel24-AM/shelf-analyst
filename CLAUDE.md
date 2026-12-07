@@ -41,6 +41,12 @@ Phase 2 (not v1): Meta/Google ad performance, monthly/quarterly review.
 - `shelf.daily_pulse(day, low_stock_days)` returns every number. `n8n/lib/pulse.js` formats them into facts (the only thing the AI sees), checks that every number in the AI summary appears in the facts, and falls back to a code-written summary if not (or if OpenAI fails). Also flags when the comparison day was a promotion day (discount rate over 15%).
 - Prompt changes: run `npm run eval-pulse` (six revealing days, real OpenAI calls, local data, prints the number check) before deploying.
 
+## Weekly report (workflow "Shelf Analyst | Weekly report")
+- Same shape as the daily pulse (both come from `buildReportWorkflow` in the builder): hourly at minute 10, "Run now" webhook `POST /webhook/shelf-weekly-report` (optional body `{ "week_start": "YYYY-MM-DD" }`). Covers the 7 days before the report day; due from the report hour on the report day, and keeps trying for up to 2 more days if the data is late. Claimed per week start in `shelf.report_runs`.
+- `shelf.weekly_report(week_start, low_stock_days)` (migration 004) returns every number: KPIs vs last week and vs the weekly average of the 4 weeks before, daily and 12-week series for the charts, top products, rising/falling products vs their own 4-week average (with price changes in the last 8 weeks and days out of stock), launches in the last 14 days, what new customers bought first, top discount codes, stock. Comparisons are left out when the store has no full history for them.
+- `n8n/lib/weekly.js` (pasted after `pulse.js`, which it builds on): facts for the AI, where changes under 5% (or 1 pt) become "steady"; `actionCandidates` decides in code the only actions the AI may suggest (reorder, review a price that cut sales, check what a promotion cost); the same number check and a code-written fallback; two QuickChart image URLs; the email, whose KPI table shows the exact figures.
+- Model gpt-5.4-mini with reasoning effort medium, about $0.015 per report. Prompt changes: run `npm run eval-weekly` (six storyline weeks) before deploying.
+
 ## Stack
 n8n, Shopify, Supabase (Postgres), OpenAI (cheaper model for pulse/alerts, stronger for weekly report and Q&A, names in config), Gmail (SMTP option), Slack, Google Sheets (config), QuickChart.
 
@@ -61,12 +67,14 @@ Fictional brand **Halden Skin** (skincare, 25 SKUs). Seeded Node generator in `g
 - `npm run setup-sheet` creates or refreshes the config Google Sheet
 - `npm run build` writes the workflow JSON; `npm run deploy` also creates/updates and activates it in n8n
 - `npm run eval-pulse` tries the daily pulse prompt on six days with real OpenAI calls (`--model`, `--days`)
+- `npm run eval-weekly` tries the weekly report prompt on six storyline weeks (`--model`, `--effort`, `--weeks`)
+- `npm run build -- --only=weekly-report` (or `deploy`) limits it to some workflows
 - `.env` values came from the other projects (Real Work Systems): Supabase, n8n, OpenAI. Never print them.
 
 ## Build phases
 1. Schema + generator + ground-truth tests (done 2026-12-07: migrations run in the shared project, `shelf` exposed in the Data API, demo data loaded and checked, anon key refused on `shelf`)
 2. Config sheet + daily pulse (done 2026-12-07: migration 003 run, Sheet created, workflow live and active, real email sent with an AI summary that passed the number check, about $0.0004 per pulse)
-3. Weekly report
+3. Weekly report (done 2026-12-07: migration 004 run, hosted output identical to the local tests, workflow live and active, real report sent with an AI write-up that passed the number check, about $0.015 per report)
 4. Watchlist alerts
 5. Slack Q&A agent
 6. Shopify ingest + dev store proof + demo top-up
