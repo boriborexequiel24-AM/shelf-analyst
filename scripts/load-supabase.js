@@ -80,10 +80,11 @@ async function main() {
     `  check: ${summary.orders} orders, $${summary.net_sales} net sales ` +
       `(expected ${truth.totals.orders} and $${truth.totals.net_sales}) ${ok ? 'OK' : 'MISMATCH'}`,
   );
-  if (!ok) process.exit(1);
+  if (!ok) process.exitCode = 1;
 }
 
+// exitCode instead of process.exit(): exiting while fetch sockets close crashes Node on Windows.
 main().catch((err) => {
   console.error(err.message);
-  process.exit(1);
+  process.exitCode = 1;
 });

@@ -44,7 +44,7 @@ Fictional brand **Halden Skin** (skincare, 25 SKUs, 365 days ending yesterday). 
 - `npm run load` loads the demo data into Supabase (`shelf` schema) over REST and checks the hosted totals. Needs `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` in `.env`. Calls `shelf.reset_demo_data()` first, which refuses to run unless the store is Halden Skin.
 
 ## Build phases
-1. Schema + generator + ground-truth tests
+1. Schema + generator + ground-truth tests (done 2026-12-07: migrations run in the shared project, `shelf` exposed in the Data API, demo data loaded and checked, anon key refused on `shelf`)
 2. Config sheet + daily pulse
 3. Weekly report
 4. Watchlist alerts
