@@ -22,7 +22,7 @@ before(async () => {
     env: { ...process.env, SUPABASE_URL: 'https://test.supabase.co', CONFIG_SHEET_ID: 'test-sheet', SLACK_SIGNING_SECRET: STAND_IN_SECRET },
     stdio: 'pipe',
   });
-  for (const slug of ['daily-pulse', 'weekly-report', 'watchlist-alerts', 'slack-actions']) {
+  for (const slug of ['daily-pulse', 'weekly-report', 'watchlist-alerts', 'slack-actions', 'slack-questions']) {
     wf[slug] = JSON.parse(fs.readFileSync(path.join(WF_DIR, `${slug}.json`), 'utf8'));
   }
   ctx = await createTestDb();
@@ -411,6 +411,157 @@ describe('Slack actions workflow (button clicks)', () => {
 
   test('the public copy has no signing secret', () => {
     const text = fs.readFileSync(path.join(WF_DIR, 'slack-actions.json'), 'utf8');
+    assert.ok(!text.includes(STAND_IN_SECRET));
+    assert.ok(text.includes('YOUR-SLACK-SIGNING-SECRET'));
+  });
+});
+
+// ---------------------------------------------------------------- Slack questions
+
+describe('Slack questions workflow, end to end (Code nodes as built)', () => {
+  const qa = require('../n8n/lib/qa');
+  const w = () => wf['slack-questions'];
+  const secret = () => w().nodes.find((n) => n.name === 'Config').parameters.jsCode.match(/"signing_secret": "([^"]+)"/)[1];
+
+  /** An event as Slack sends it: a JSON body, signed with the signing secret. */
+  function eventRequest(payload, { key = secret(), tamper = false } = {}) {
+    const raw = JSON.stringify(payload);
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = `v0=${crypto.createHmac('sha256', key).update(`v0:${timestamp}:${raw}`).digest('hex')}`;
+    const sent = tamper ? raw.replace('last month', 'last year') : raw;
+    return { json: { headers: { 'x-slack-request-timestamp': timestamp, 'x-slack-signature': signature }, body: JSON.parse(sent) }, binary: { data: {} }, raw: sent };
+  }
+
+  const dm = (text, ts, thread) => ({
+    type: 'event_callback',
+    authorizations: [{ user_id: 'UBOT' }],
+    event: { type: 'message', channel_type: 'im', channel: 'D0OWNER', user: 'U0OWNER', text, ts, ...(thread ? { thread_ts: thread } : {}) },
+  });
+  const toolCall = (calls) => ({
+    output: [
+      { type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: 'opaque' },
+      ...calls.map(([name, args], i) => ({ type: 'function_call', id: `fc_${i}`, call_id: `call_${name}_${i}`, name, arguments: JSON.stringify(args) })),
+    ],
+    usage: { input_tokens: 2000, output_tokens: 150 },
+  });
+
+  /** Runs the workflow from the Slack request to "Finish answer". ai(k, body, state) gives the reply of round k. */
+  async function ask(payload, ai, { placeholder = { ok: true, ts: '9999.1' } } = {}) {
+    const out = {};
+    const req = eventRequest(payload);
+    out['Slack event'] = [req];
+    const config = (await runItems(w(), 'Config', out, [req]))[0];
+    const helpers = { getBinaryDataBuffer: async () => Buffer.from(req.raw, 'utf8') };
+    const read = (await runItems(w(), 'Read Slack request', out, [config], { helpers }))[0].json;
+    const signed = { ...read, expected_signature: crypto.createHmac('sha256', config.json.signing_secret).update(read.base_string).digest('hex') };
+    out['Sign request'] = [{ json: signed }];
+    const genuine = expression(w(), 'Genuine Slack request?')(signed);
+    if (!genuine) return { genuine };
+    const ev = (await runItems(w(), 'Read event', out, [{ json: signed }]))[0].json;
+    if (!ev.answer) return { genuine, ev };
+    const [c] = await ctx.rows('select qa_claim($1, $2, $3, $4, $5, $6) as c', [ev.channel, ev.thread_ts, ev.message_ts, ev.user, ev.question, ev.need_known_thread]);
+    out['Claim question'] = [{ json: c.c }];
+    if (!c.c.claimed) return { genuine, ev, claim: c.c };
+    out['Post placeholder'] = [{ json: placeholder }];
+    out['Read settings'] = [{ json: { values: settingsRows() } }];
+    let req2 = (await runItems(w(), 'Build AI request', out, out['Read settings']))[0].json;
+    const bodies = [req2.body];
+    let reply;
+    for (let k = 1; ; k += 1) {
+      const response = ai(k, req2.body, req2.state);
+      out[`Ask AI ${k}`] = [{ json: response }];
+      reply = (await runItems(w(), `Read reply ${k}`, out, out[`Ask AI ${k}`]))[0].json;
+      if (reply.done || k === qa.QA_MAX_ROUNDS) break;
+      const [t] = await ctx.rows('select qa_tools($1, $2) as r', [JSON.stringify(reply.calls), 14]);
+      out[`Run tools ${k}`] = [{ json: t.r }];
+      req2 = (await runItems(w(), `Build AI request ${k + 1}`, out, out[`Run tools ${k}`]))[0].json;
+      bodies.push(req2.body);
+    }
+    const finish = (await runItems(w(), 'Finish answer', out, [{ json: reply }]))[0].json;
+    await ctx.rows('select qa_finish($1, $2, $3, $4, $5)', [c.c.id, 'answered', finish.answer, '9999.1', JSON.stringify(finish.detail)]);
+    return { genuine, ev, claim: c.c, bodies, finish };
+  }
+
+  /** An answer that quotes the formatted tool results (as a good model does). */
+  const quoting = (state) => {
+    const m = state.tool_results[0].output.metrics;
+    return aiReply({ answer: `Net sales were *${m.net_sales}* from ${m.orders} orders in ${state.tool_results[0].output.period.label}.` }, { input_tokens: 2500, output_tokens: 80 });
+  };
+
+  test('a DM: tools run, the checked AI answer replaces "Looking into it"', async () => {
+    await ctx.db.exec('truncate qa_turns restart identity');
+    const r = await ask(dm('How did we do last month?', '100.1'), (k, body, state) => (k === 1
+      ? toolCall([['sales_summary', { period: 'last_month', from: null, to: null, product: null }]])
+      : quoting(state)));
+    assert.equal(r.genuine, true);
+    assert.equal(r.bodies.length, 2);
+    assert.equal(r.bodies[0].model, 'gpt-5.4-mini', 'the weekly model from the Sheet');
+    assert.equal(r.bodies[0].reasoning.effort, 'low');
+    const outputs = r.bodies[1].input.filter((i) => i.type === 'function_call_output');
+    assert.equal(outputs.length, 1);
+    assert.match(outputs[0].output, /"label":"Nov 1 to 30, 2026"/);
+    assert.ok(r.bodies[1].input.some((i) => i.type === 'reasoning'), 'reasoning items are passed back');
+
+    assert.equal(r.finish.detail.source, 'ai');
+    assert.deepEqual(r.finish.detail.tools, ['sales_summary']);
+    assert.ok(r.finish.detail.ai_cost_usd > 0);
+    assert.equal(r.finish.method, 'chat.update');
+    assert.equal(r.finish.body.ts, '9999.1');
+    assert.match(r.finish.answer, /^Net sales were \*\$76,512\* from 1,348 orders in Nov 1 to 30, 2026\.$/);
+  });
+
+  test('a follow-up in the thread gets the history; the same message twice is answered once', async () => {
+    const r = await ask(dm('And the month before?', '100.5', '100.1'), (k, body, state) => (k === 1
+      ? toolCall([['sales_summary', { period: 'custom', from: '2026-10-01', to: '2026-10-31', product: null }]])
+      : quoting(state)));
+    assert.deepEqual(r.bodies[0].input.slice(0, 2).map((i) => i.role), ['user', 'assistant']);
+    assert.match(r.bodies[0].input[1].content, /\$76,512/);
+    assert.equal(r.finish.detail.source, 'ai');
+    const again = await ask(dm('And the month before?', '100.5', '100.1'), () => { throw new Error('should not reach the AI'); });
+    assert.equal(again.claim.reason, 'duplicate');
+  });
+
+  test('the last round must answer, and an invented number falls back to code', async () => {
+    const r = await ask(dm('Tell me everything', '200.1'), (k) => (k < 3
+      ? toolCall([['stock_levels', { product: null }]])
+      : aiReply({ answer: 'You have 123,456 units in stock.' })));
+    assert.equal(r.bodies.length, 3);
+    assert.equal(r.bodies[2].tool_choice, 'none');
+    assert.equal(r.finish.detail.rounds, 3);
+    assert.equal(r.finish.detail.source, 'fallback');
+    assert.deepEqual(r.finish.detail.unknown_numbers, [123456]);
+    assert.match(r.finish.answer, /^Here is what the data shows:\n• \*Stock as of /);
+  });
+
+  test('an OpenAI failure still answers, posted fresh when the placeholder failed', async () => {
+    const r = await ask(dm('How are we doing?', '300.1'), () => ({ error: { message: 'timeout' } }), { placeholder: { ok: false, error: 'not_in_channel' } });
+    assert.equal(r.finish.detail.source, 'fallback');
+    assert.match(r.finish.detail.fallback_reason, /^ai_call_failed: timeout/);
+    assert.equal(r.finish.method, 'chat.postMessage');
+    assert.equal(r.finish.body.thread_ts, '300.1');
+    assert.match(r.finish.answer, /^Sorry/);
+  });
+
+  test('Slack\'s URL check is answered; a tampered request is refused; chatter is ignored', async () => {
+    const check = await ask({ type: 'url_verification', challenge: 'chal-123' }, () => null);
+    assert.deepEqual(check.ev.respond, { challenge: 'chal-123' });
+    assert.equal(w().nodes.find((n) => n.name === 'Reply to Slack').parameters.responseBody, '={{ $json.respond }}');
+
+    const out = {};
+    const req = eventRequest(dm('How did we do last month?', '400.1'), { tamper: true });
+    out['Slack event'] = [req];
+    const config = (await runItems(w(), 'Config', out, [req]))[0];
+    const read = (await runItems(w(), 'Read Slack request', out, [config], { helpers: { getBinaryDataBuffer: async () => Buffer.from(req.raw) } }))[0].json;
+    const expected = crypto.createHmac('sha256', config.json.signing_secret).update(read.base_string).digest('hex');
+    assert.equal(expression(w(), 'Genuine Slack request?')({ ...read, expected_signature: expected }), false);
+
+    const chatter = await ask({ ...dm('lunch?', '500.1'), event: { ...dm('lunch?', '500.1').event, channel_type: 'channel' } }, () => null);
+    assert.equal(chatter.ev.answer, false);
+  });
+
+  test('the workflow has as many AI rounds as the library allows; no secret in the public copy', () => {
+    assert.equal(w().nodes.filter((n) => /^Ask AI \d$/.test(n.name)).length, qa.QA_MAX_ROUNDS);
+    const text = fs.readFileSync(path.join(WF_DIR, 'slack-questions.json'), 'utf8');
     assert.ok(!text.includes(STAND_IN_SECRET));
     assert.ok(text.includes('YOUR-SLACK-SIGNING-SECRET'));
   });

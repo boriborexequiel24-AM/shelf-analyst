@@ -169,7 +169,7 @@ describe('alert lifecycle (run_alerts)', () => {
   test('reset_demo_data clears alerts too', async () => {
     assert.match(
       (await ctx.rows("select pg_get_functiondef('shelf.reset_demo_data'::regproc) as d"))[0].d,
-      /truncate alerts/,
+      /truncate [^;]*\balerts\b/,
     );
   });
 });

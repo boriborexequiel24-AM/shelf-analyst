@@ -27,6 +27,15 @@
     }
   },
   "settings": {
+    "event_subscriptions": {
+      "request_url": "https://YOUR-N8N-DOMAIN/webhook/shelf-slack-events",
+      "bot_events": [
+        "app_mention",
+        "message.channels",
+        "message.groups",
+        "message.im"
+      ]
+    },
     "interactivity": {
       "is_enabled": true,
       "request_url": "https://YOUR-N8N-DOMAIN/webhook/shelf-slack-actions"

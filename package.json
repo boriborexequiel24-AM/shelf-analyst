@@ -11,6 +11,7 @@
     "slack-manifest": "node scripts/slack-manifest.js",
     "eval-pulse": "node scripts/eval-pulse.js",
     "eval-weekly": "node scripts/eval-weekly.js",
+    "eval-qa": "node scripts/eval-qa.js",
     "build": "node scripts/build-workflows.js",
     "deploy": "node scripts/build-workflows.js --deploy --activate",
     "test": "node --test \"tests/**/*.test.js\""

@@ -417,5 +417,6 @@ if (typeof module !== 'undefined' && module.exports) {
     aiCostUsd, checkNumbers, fallbackSummary, renderPulseEmail, tidy,
     // shared with weekly.js (in n8n the two files are pasted into one Code node)
     signedPts, plainPct, count, dayParts, dayLabel, shortDay, spanLabel, esc, COLORS, table, section, MONTHS,
+    numbersIn,
   };
 }
