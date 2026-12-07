@@ -1,0 +1,13 @@
+node_modules/
+.env
+.env.*
+!.env.example
+
+# Generated demo data (rebuild with: npm run generate)
+data/generated/
+
+# Private files, never committed
+private/
+
+.DS_Store
+Thumbs.db
