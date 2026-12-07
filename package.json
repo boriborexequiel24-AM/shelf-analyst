@@ -6,6 +6,7 @@
   "type": "commonjs",
   "scripts": {
     "generate": "node generator/cli.js",
+    "load": "node scripts/load-supabase.js",
     "test": "node --test \"tests/**/*.test.js\""
   },
   "engines": {

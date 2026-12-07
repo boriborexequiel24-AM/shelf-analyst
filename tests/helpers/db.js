@@ -17,6 +17,8 @@ async function createTestDb() {
   const db = new PGlite();
   const files = fs.readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith('.sql')).sort();
   for (const f of files) await db.exec(fs.readFileSync(path.join(MIGRATIONS_DIR, f), 'utf8'));
+  // Tests call the functions unqualified, like n8n does with Content-Profile: shelf.
+  await db.exec('set search_path = shelf');
 
   const ds = generate({ endDate: TEST_END_DATE });
   await db.exec(datasetToSql(ds));

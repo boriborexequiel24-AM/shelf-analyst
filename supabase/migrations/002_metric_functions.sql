@@ -13,31 +13,41 @@
 
 -- ---------------------------------------------------------------- helpers
 
-create or replace function store_tz() returns text
-language sql stable as $$
+create or replace function shelf.store_tz() returns text
+language sql stable
+set search_path = shelf, pg_temp
+as $$
   select coalesce((select timezone from store_settings where id = 1), 'UTC')
 $$;
 
 -- Store-local calendar day of a timestamp.
-create or replace function local_day(p_ts timestamptz) returns date
-language sql stable as $$
+create or replace function shelf.local_day(p_ts timestamptz) returns date
+language sql stable
+set search_path = shelf, pg_temp
+as $$
   select (p_ts at time zone store_tz())::date
 $$;
 
 -- The instant a store-local day starts.
-create or replace function local_start(p_day date) returns timestamptz
-language sql stable as $$
+create or replace function shelf.local_start(p_day date) returns timestamptz
+language sql stable
+set search_path = shelf, pg_temp
+as $$
   select (p_day::timestamp at time zone store_tz())
 $$;
 
-create or replace function data_through() returns date
-language sql stable as $$
+create or replace function shelf.data_through() returns date
+language sql stable
+set search_path = shelf, pg_temp
+as $$
   select data_through from store_settings where id = 1
 $$;
 
 -- Percent change, null when there is no base to compare against.
-create or replace function pct_change(p_current numeric, p_previous numeric) returns numeric
-language sql immutable as $$
+create or replace function shelf.pct_change(p_current numeric, p_previous numeric) returns numeric
+language sql immutable
+set search_path = shelf, pg_temp
+as $$
   select case when p_previous is null or p_previous = 0 then null
               else round((p_current - p_previous) / abs(p_previous) * 100, 1) end
 $$;
@@ -46,7 +56,7 @@ $$;
 -- One row per store day in the range (days with no sales return zeros).
 -- p_skus filters to lines of those SKUs; orders then means orders containing them.
 
-create or replace function daily_sales(p_start date, p_end date, p_skus text[] default null)
+create or replace function shelf.daily_sales(p_start date, p_end date, p_skus text[] default null)
 returns table (
   day          date,
   orders       integer,
@@ -58,7 +68,9 @@ returns table (
   cogs         numeric,
   gross_profit numeric
 )
-language sql stable as $$
+language sql stable
+set search_path = shelf, pg_temp
+as $$
   with days as (
     select d::date as day
     from generate_series(p_start, p_end, interval '1 day') as d
@@ -108,7 +120,7 @@ $$;
 -- ---------------------------------------------------------------- period_summary
 -- The fixed KPI set for one period. Percentages are 0-100, rounded to 1 decimal.
 
-create or replace function period_summary(p_start date, p_end date, p_skus text[] default null)
+create or replace function shelf.period_summary(p_start date, p_end date, p_skus text[] default null)
 returns table (
   orders                  integer,
   units                   integer,
@@ -125,7 +137,9 @@ returns table (
   returning_customer_pct  numeric,
   new_customer_orders     integer
 )
-language sql stable as $$
+language sql stable
+set search_path = shelf, pg_temp
+as $$
   with totals as (
     select sum(orders)::integer as orders, sum(units)::integer as units,
            sum(gross_sales) as gross_sales, sum(discounts) as discounts,
@@ -173,13 +187,15 @@ $$;
 -- Current vs previous period, one row per metric. For metrics that are already
 -- percentages, "change" is the difference in points.
 
-create or replace function compare_periods(
+create or replace function shelf.compare_periods(
   p_cur_start date, p_cur_end date,
   p_prev_start date, p_prev_end date,
   p_skus text[] default null
 )
 returns table (metric text, current_value numeric, previous_value numeric, change numeric, change_pct numeric)
-language sql stable as $$
+language sql stable
+set search_path = shelf, pg_temp
+as $$
   with c as (select * from period_summary(p_cur_start, p_cur_end, p_skus)),
        p as (select * from period_summary(p_prev_start, p_prev_end, p_skus)),
        pairs as (
@@ -204,7 +220,7 @@ $$;
 -- ---------------------------------------------------------------- product_performance
 -- Every variant that existed during the period, with its sales and share of revenue.
 
-create or replace function product_performance(p_start date, p_end date)
+create or replace function shelf.product_performance(p_start date, p_end date)
 returns table (
   sku               text,
   title             text,
@@ -220,7 +236,9 @@ returns table (
   revenue_share_pct numeric,
   rank              integer
 )
-language sql stable as $$
+language sql stable
+set search_path = shelf, pg_temp
+as $$
   with sold as (
     select l.variant_id,
            sum(l.quantity)                             as units,
@@ -274,7 +292,7 @@ $$;
 -- avg_daily_units is per in-stock day, so a stockout doesn't make demand look low.
 -- A stockout day is a day that ended with zero available.
 
-create or replace function inventory_status(p_as_of date default null, p_lookback_days integer default 28)
+create or replace function shelf.inventory_status(p_as_of date default null, p_lookback_days integer default 28)
 returns table (
   sku              text,
   title            text,
@@ -284,7 +302,9 @@ returns table (
   avg_daily_units  numeric,
   days_of_cover    numeric
 )
-language sql stable as $$
+language sql stable
+set search_path = shelf, pg_temp
+as $$
   with params as (
     select coalesce(p_as_of, data_through()) as as_of
   ),
@@ -338,7 +358,7 @@ $$;
 -- of the same weekday over the previous 4 weeks. Thresholds live in the config
 -- sheet and are applied by the alerts workflow, not here.
 
-create or replace function watchlist_check(p_day date default null, p_skus text[] default null)
+create or replace function shelf.watchlist_check(p_day date default null, p_skus text[] default null)
 returns table (
   sku             text,
   title           text,
@@ -350,7 +370,9 @@ returns table (
   available       integer,
   days_of_cover   numeric
 )
-language sql stable as $$
+language sql stable
+set search_path = shelf, pg_temp
+as $$
   with params as (
     select coalesce(p_day, data_through()) as d
   ),
@@ -404,9 +426,11 @@ $$;
 -- ---------------------------------------------------------------- new_customer_products
 -- Which products show up in customers' first orders: what brings new people in.
 
-create or replace function new_customer_products(p_start date, p_end date)
+create or replace function shelf.new_customer_products(p_start date, p_end date)
 returns table (sku text, title text, first_orders integer, share_pct numeric)
-language sql stable as $$
+language sql stable
+set search_path = shelf, pg_temp
+as $$
   with firsts as (
     select distinct on (o.customer_id) o.id, o.created_at
     from orders o
@@ -432,11 +456,27 @@ language sql stable as $$
   order by c.n desc, c.sku
 $$;
 
--- Supabase: these functions are for the service role (n8n) only.
+-- ---------------------------------------------------------------- reset_demo_data
+-- Empties the store tables so the demo seed can be reloaded over REST.
+-- Refuses to run once real Shopify data has arrived (shop name no longer the demo brand).
+
+create or replace function shelf.reset_demo_data() returns void
+language plpgsql volatile
+set search_path = shelf, pg_temp
+as $$
+begin
+  if exists (select 1 from store_settings where shop_name <> 'Halden Skin') then
+    raise exception 'reset_demo_data only runs on the Halden Skin demo store';
+  end if;
+  truncate inventory_snapshots, refund_lines, order_lines, orders, customers, variants, products, store_settings;
+end $$;
+
+-- Supabase: these functions are for the service role (n8n and the loader) only.
+-- Touches the shelf schema only; the other demos in this project are left alone.
 do $$
 begin
-  if exists (select 1 from pg_roles where rolname = 'anon') then
-    revoke execute on all functions in schema public from public, anon, authenticated;
-    grant execute on all functions in schema public to service_role;
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    revoke execute on all functions in schema shelf from public, anon, authenticated;
+    grant execute on all functions in schema shelf to service_role;
   end if;
 end $$;

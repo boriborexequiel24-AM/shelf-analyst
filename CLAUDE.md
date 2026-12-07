@@ -18,6 +18,13 @@ Phase 2 (not v1): Meta/Google ad performance, monthly/quarterly review.
 - Single-tenant: one deployment per client. Everything brand-specific lives in config (Google Sheet), never hardcoded in workflows.
 - The client setup guide lives in `private/` and is never committed or mentioned in any README. Tell the user when it's done so they can save it themselves.
 
+## Supabase (shared project)
+- Uses the **invoice demo's Supabase project**, shared with the other demos (free plan limit). Everything lives in the **`shelf` schema**. Never create, change or clean up anything in `public` (invoices), `leads`, `ops`, `gym`, `crm` or `support`.
+- Every table, index and function in the migrations is schema-qualified, and functions set `search_path = shelf, pg_temp`. A test fails if a migration creates anything outside `shelf`.
+- Only `service_role` gets usage on `shelf`; anon and authenticated get nothing, so exposing it in the Data API opens nothing publicly.
+- Migrations are run by hand in the Supabase SQL Editor (the Supabase connector isn't used for this project). The seed is too big for the editor, so `npm run load` sends it over REST with the service key and `Content-Profile: shelf`, the same way n8n calls the RPCs.
+- The user creates accounts and repos (Supabase, GitHub) themselves. Don't use the Supabase or GitHub connectors.
+
 ## Stack
 n8n, Shopify, Supabase (Postgres), OpenAI (cheaper model for pulse/alerts, stronger for weekly report and Q&A, names in config), Gmail (SMTP option), Slack, Google Sheets (config), QuickChart.
 
@@ -34,6 +41,7 @@ Fictional brand **Halden Skin** (skincare, 25 SKUs, 365 days ending yesterday). 
 ## Commands
 - `npm run generate` writes `data/generated/seed.sql` and `ground-truth.json` (`--seed`, `--end YYYY-MM-DD`)
 - `npm test` loads schema + seed into PGlite (in-process Postgres) and checks the metric SQL against the generator's ground truth
+- `npm run load` loads the demo data into Supabase (`shelf` schema) over REST and checks the hosted totals. Needs `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` in `.env`. Calls `shelf.reset_demo_data()` first, which refuses to run unless the store is Halden Skin.
 
 ## Build phases
 1. Schema + generator + ground-truth tests

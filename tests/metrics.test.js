@@ -203,6 +203,28 @@ describe('planted storylines are visible through the SQL', () => {
   });
 });
 
+describe('shared Supabase project safety', () => {
+  test('migrations create nothing outside the shelf schema', async () => {
+    const tables = await ctx.rows(
+      `select table_schema, table_name from information_schema.tables
+       where table_schema not in ('shelf', 'pg_catalog', 'information_schema')`,
+    );
+    const functions = await ctx.rows(
+      `select n.nspname, p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+       where n.nspname not in ('shelf', 'pg_catalog', 'information_schema')`,
+    );
+    assert.deepEqual(tables, []);
+    assert.deepEqual(functions, []);
+  });
+
+  test('reset_demo_data refuses to wipe a real store', async () => {
+    const { db } = ctx;
+    await db.exec("update store_settings set shop_name = 'Real Client Co'");
+    await assert.rejects(db.exec('select reset_demo_data()'), /only runs on the Halden Skin demo store/);
+    await db.exec("update store_settings set shop_name = 'Halden Skin'");
+  });
+});
+
 describe('generator', () => {
   test('same seed and end date produce identical data', () => {
     const { generate } = require('../generator/generate');
