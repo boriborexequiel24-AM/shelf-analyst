@@ -7,20 +7,22 @@ const { execFileSync } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const { createTestDb } = require('./helpers/db');
+const crypto = require('node:crypto');
 const { SETTINGS, WEEKDAY_NAMES } = require('../n8n/lib/settings');
 
 const ROOT = path.join(__dirname, '..');
 const WF_DIR = path.join(ROOT, 'n8n', 'workflows');
+const STAND_IN_SECRET = 'stand-in-signing-secret-8f3a';
 
 let ctx;
 const wf = {};
 before(async () => {
   // Build with stand-in values so the test never needs the real .env.
   execFileSync(process.execPath, [path.join(ROOT, 'scripts', 'build-workflows.js')], {
-    env: { ...process.env, SUPABASE_URL: 'https://test.supabase.co', CONFIG_SHEET_ID: 'test-sheet' },
+    env: { ...process.env, SUPABASE_URL: 'https://test.supabase.co', CONFIG_SHEET_ID: 'test-sheet', SLACK_SIGNING_SECRET: STAND_IN_SECRET },
     stdio: 'pipe',
   });
-  for (const slug of ['daily-pulse', 'weekly-report']) {
+  for (const slug of ['daily-pulse', 'weekly-report', 'watchlist-alerts', 'slack-actions']) {
     wf[slug] = JSON.parse(fs.readFileSync(path.join(WF_DIR, `${slug}.json`), 'utf8'));
   }
   ctx = await createTestDb();
@@ -231,5 +233,185 @@ describe('weekly report workflow, end to end (Code nodes as built)', () => {
     assert.equal((await run({ weekly_report_day: dayName(2), weekly_report_hour: 23 })).decide.due, true, 'two days late');
     assert.equal((await run({ weekly_report_day: dayName(3), weekly_report_hour: 0 })).decide.due, false, 'three days is too late');
     assert.equal((await run({ weekly_report: 'off', weekly_report_day: dayName(0), weekly_report_hour: 0 })).decide.due, false);
+  });
+});
+
+// ---------------------------------------------------------------- watchlist alerts and Slack buttons
+
+const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+
+/** Run one Code node on several items. outputs maps node names to their items ([{ json, binary }]). */
+async function runItems(workflow, name, outputs, inputItems, self = {}) {
+  const node = workflow.nodes.find((n) => n.name === name);
+  assert.ok(node, `node "${name}" exists`);
+  const items = (other) => {
+    if (!(other in outputs)) throw new Error(`${name} reads node "${other}", which hasn't run`);
+    return outputs[other];
+  };
+  const $ = (other) => ({ first: () => items(other)[0], all: () => items(other) });
+  const $input = { first: () => inputItems[0], all: () => inputItems };
+  const fn = new AsyncFunction('$input', '$', 'Buffer', node.parameters.jsCode);
+  outputs[name] = await fn.call(self, $input, $, Buffer);
+  return outputs[name];
+}
+
+/** An n8n expression from a node parameter, as a function of $json. */
+function expression(workflow, nodeName) {
+  const node = workflow.nodes.find((n) => n.name === nodeName);
+  const left = node.parameters.conditions.conditions[0].leftValue;
+  return new Function('$json', `return (${left.replace(/^=\{\{\s*/, '').replace(/\s*\}\}$/, '')});`);
+}
+
+const watchlistSheet = (rows) => ({ values: rows });
+const slackOk = (m) => ({ ok: true, channel: 'C0ALERTS', ts: `1765.${m.alert_id}` });
+
+/** Runs the alerts workflow from trigger to "Record posts", with Slack's replies faked. */
+async function runAlerts({ trigger, settings, watchlist = watchlistSheet([]), reply = slackOk }) {
+  const w = wf['watchlist-alerts'];
+  const out = {};
+  await runItems(w, 'Config', out, [{ json: trigger }]);
+  out['Read settings'] = [{ json: { values: settingsRows(settings) } }];
+  out['Read watchlist'] = [{ json: watchlist }];
+  const [clock] = await ctx.rows('select store_clock() as c');
+  out['Store clock'] = [{ json: clock.c }];
+  const d = (await runItems(w, 'Decide', out, out['Store clock']))[0].json;
+  if (!d.due || !d.fresh) return { d };
+  const [r] = await ctx.rows('select run_alerts($1::date, $2) as r', [d.day, JSON.stringify(d.rules)]);
+  out['Check alerts'] = [{ json: r.r }];
+  const msgs = (await runItems(w, 'Build messages', out, out['Check alerts'])).map((i) => i.json);
+  if (!msgs[0].has_post) return { d, msgs };
+  out['Post to Slack'] = msgs.map((m) => ({ json: reply(m) }));
+  const rep = (await runItems(w, 'Read Slack replies', out, out['Post to Slack']))[0].json;
+  await ctx.rows('select alerts_posted($1)', [JSON.stringify(rep.results)]);
+  return { d, msgs, rep };
+}
+
+describe('watchlist alerts workflow, end to end (Code nodes as built)', () => {
+  test('"Run now" for Jul 6 posts the stockout and low stock once, then stays quiet', async () => {
+    await ctx.db.exec('truncate alerts restart identity');
+    const r = await runAlerts({ trigger: { body: { day: '2026-07-06' } } });
+    assert.equal(r.d.manual, true);
+    assert.equal(r.d.day, '2026-07-06');
+    assert.equal(r.d.channel, '#shelf-alerts');
+    assert.deepEqual(r.msgs.map((m) => `${m.kind}:${m.sku}`).sort(), ['low_stock:HS-SPF-TNT', 'out_of_stock:HS-CLN-GEL']);
+    assert.ok(r.msgs.every((m) => m.post.channel === '#shelf-alerts' && m.post.blocks.length === 3));
+    assert.equal(r.rep.status, 'sent');
+    assert.equal(r.rep.detail.posted, 2);
+    const [row] = await ctx.rows("select slack_channel, slack_ts from alerts where kind = 'out_of_stock'");
+    assert.equal(row.slack_channel, 'C0ALERTS');
+
+    const again = await runAlerts({ trigger: { body: { day: '2026-07-06' } } });
+    assert.equal(again.msgs[0].has_post, false);
+    assert.equal(again.msgs[0].detail.quiet, 2);
+    assert.equal(again.msgs[0].status, 'sent');
+  });
+
+  test('the Watchlist tab is applied, and a missing tab watches everything', async () => {
+    await ctx.db.exec('truncate alerts restart identity');
+    const off = await runAlerts({
+      trigger: { body: { day: '2026-07-06' } },
+      watchlist: watchlistSheet([['HS-CLN-GEL', 'Gentle Gel Cleanser', 'no', '', '']]),
+    });
+    assert.deepEqual(off.msgs.map((m) => m.sku), ['HS-SPF-TNT']);
+
+    await ctx.db.exec('truncate alerts restart identity');
+    const missing = await runAlerts({ trigger: { body: { day: '2026-07-06' } }, watchlist: { error: { message: 'Unable to parse range' } } });
+    assert.equal(missing.msgs.length, 2);
+    assert.ok(missing.rep.detail.settings_warnings.some((x) => x.includes('Watchlist tab could not be read')));
+  });
+
+  test('when no post reaches Slack the run fails, and the alerts are posted again next time', async () => {
+    await ctx.db.exec('truncate alerts restart identity');
+    const r = await runAlerts({ trigger: { body: { day: '2026-07-06' } }, reply: () => ({ ok: false, error: 'not_in_channel' }) });
+    assert.equal(r.rep.status, 'failed');
+    assert.deepEqual(r.rep.errors, ['not_in_channel']);
+    const retry = await runAlerts({ trigger: { body: { day: '2026-07-06' } } });
+    assert.equal(retry.msgs.length, 2);
+  });
+
+  test('the schedule fires from the alerts hour and not when switched off; a day without data is held', async () => {
+    const [clock] = await ctx.rows('select store_clock() as c');
+    const hour = clock.c.local_hour;
+    if (hour < 23) assert.equal((await runAlerts({ trigger: {}, settings: { alerts_hour: hour + 1 } })).d.due, false);
+    const onTime = (await runAlerts({ trigger: {}, settings: { alerts_hour: hour } })).d;
+    assert.equal(onTime.due, true);
+    assert.equal(onTime.manual, false);
+    assert.equal((await runAlerts({ trigger: {}, settings: { slack_alerts: 'off', alerts_hour: 0 } })).d.due, false);
+    const late = (await runAlerts({ trigger: { body: { day: '2026-12-09' } } })).d;
+    assert.equal(late.fresh, false);
+  });
+});
+
+describe('Slack actions workflow (button clicks)', () => {
+  /** A click as Slack sends it: form-encoded payload, signed with the signing secret. */
+  function slackRequest(payload, { secret, age = 0, tamper = false } = {}) {
+    const raw = `payload=${encodeURIComponent(JSON.stringify(payload))}`;
+    const timestamp = String(Math.floor(Date.now() / 1000) - age);
+    const signature = `v0=${crypto.createHmac('sha256', secret).update(`v0:${timestamp}:${raw}`).digest('hex')}`;
+    const sentRaw = tamper ? raw.replace('snooze_alert', 'handle_alert') : raw;
+    return {
+      json: {
+        headers: { 'x-slack-request-timestamp': timestamp, 'x-slack-signature': signature },
+        body: { payload: decodeURIComponent(sentRaw.slice('payload='.length)) },
+      },
+      binary: { data: { mimeType: 'application/x-www-form-urlencoded' } },
+      raw: sentRaw,
+    };
+  }
+
+  /** Runs the workflow up to "Genuine Slack request?" and returns the outputs and the verdict. */
+  async function receive(req) {
+    const w = wf['slack-actions'];
+    const out = { 'Slack button': [req] };
+    const config = (await runItems(w, 'Config', out, [req]))[0];
+    assert.ok(config.binary, 'the raw body is passed on');
+    const helpers = { getBinaryDataBuffer: async () => Buffer.from(req.raw, 'utf8') };
+    const read = (await runItems(w, 'Read Slack request', out, [config], { helpers }))[0].json;
+    const expected = crypto.createHmac('sha256', config.json.signing_secret).update(read.base_string).digest('hex');
+    const signed = { ...read, expected_signature: expected };
+    out['Sign request'] = [{ json: signed }];
+    return { w, out, genuine: expression(w, 'Genuine Slack request?')(signed) };
+  }
+
+  const clickPayload = (alertId, actionId, blocks) => ({
+    type: 'block_actions',
+    user: { id: 'U0OWNER', username: 'owner' },
+    channel: { id: 'C0ALERTS' },
+    message: { ts: '1765.1', text: 'Out of stock: Gentle Gel Cleanser', blocks },
+    actions: [{ action_id: actionId, value: String(alertId) }],
+  });
+
+  test('a genuine "Snooze 7 days" click snoozes the alert and removes the buttons', async () => {
+    await ctx.db.exec('truncate alerts restart identity');
+    const run = await runAlerts({ trigger: { body: { day: '2026-07-06' } } });
+    const msg = run.msgs.find((m) => m.kind === 'out_of_stock');
+    const secret = wf['slack-actions'].nodes.find((n) => n.name === 'Config').parameters.jsCode.match(/"signing_secret": "([^"]+)"/)[1];
+
+    const { w, out, genuine } = await receive(slackRequest(clickPayload(msg.alert_id, 'snooze_alert', msg.post.blocks), { secret }));
+    assert.equal(genuine, true);
+    const click = (await runItems(w, 'Read click', out, out['Sign request']))[0].json;
+    assert.equal(expression(w, 'Alert button?')(click), true);
+    assert.deepEqual([click.action, click.alert_id, click.by], ['snooze', msg.alert_id, 'owner (U0OWNER)']);
+
+    const [res] = await ctx.rows('select resolve_alert($1, $2, $3) as r', [click.alert_id, click.action, click.by]);
+    assert.equal(res.r.status, 'snoozed');
+    const update = (await runItems(w, 'Build update', out, [{ json: res.r }]))[0].json.body;
+    assert.deepEqual([update.channel, update.ts], ['C0ALERTS', '1765.1']);
+    assert.ok(!update.blocks.some((b) => b.type === 'actions'));
+    assert.match(update.blocks.at(-1).elements[0].text, /^:zzz: Snoozed by <@U0OWNER>\. Quiet until /);
+  });
+
+  test('a tampered, unsigned or old request is refused', async () => {
+    const secret = wf['slack-actions'].nodes.find((n) => n.name === 'Config').parameters.jsCode.match(/"signing_secret": "([^"]+)"/)[1];
+    const payload = clickPayload(1, 'snooze_alert', []);
+    assert.equal((await receive(slackRequest(payload, { secret, tamper: true }))).genuine, false);
+    assert.equal((await receive(slackRequest(payload, { secret: 'wrong-secret' }))).genuine, false);
+    assert.equal((await receive(slackRequest(payload, { secret, age: 600 }))).genuine, false);
+  });
+
+  test('the public copy has no signing secret', () => {
+    const text = fs.readFileSync(path.join(WF_DIR, 'slack-actions.json'), 'utf8');
+    assert.ok(!text.includes(STAND_IN_SECRET));
+    assert.ok(text.includes('YOUR-SLACK-SIGNING-SECRET'));
   });
 });

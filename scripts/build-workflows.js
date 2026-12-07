@@ -10,8 +10,10 @@
 //
 // Credentials: Supabase, OpenAI, Gmail and Google Sheets are borrowed by name
 // (N8N_CRED_* in .env) from credentials existing workflows already use, and never
-// changed. The webhook secret is this project's own; it is created from .env the
-// first time. Only workflows named "Shelf Analyst | ..." are ever created or changed.
+// changed. The webhook secret and the Slack bot are this project's own; they are
+// created from .env the first time. The Slack signing secret is written into the
+// Slack actions workflow and replaced by a placeholder in the public copy.
+// Only workflows named "Shelf Analyst | ..." are ever created or changed.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -365,11 +367,253 @@ function buildWeeklyWorkflow(env) {
   });
 }
 
+// ---------------------------------------------------------------- watchlist alerts
+
+const ALERTS_NAME = `${PREFIX} Watchlist alerts`;
+const ALERTS_WEBHOOK = 'shelf-watchlist-alerts';
+const ACTIONS_NAME = `${PREFIX} Slack actions`;
+const ACTIONS_WEBHOOK = 'shelf-slack-actions';
+const SIGNING_SECRET_PLACEHOLDER = 'YOUR-SLACK-SIGNING-SECRET';
+
+const ALERTS_DECIDE_CODE = `${LIB('settings.js')}
+// Is the alert check due, for which store day, and is the data in yet?
+const config = $('Config').first().json;
+const clock = $('Store clock').first().json;
+const { settings, warnings } = parseSettings($('Read settings').first().json.values || []);
+const sheet = $('Read watchlist').first().json;
+const watchlist = parseWatchlist(sheet.values || []);
+if (sheet.error) warnings.push('Watchlist tab could not be read, so every product is watched with the Settings tab limits');
+
+const minusDays = (iso, n) => new Date(Date.parse(iso + 'T00:00:00Z') - n * 86400000).toISOString().slice(0, 10);
+const requested = config.request.day;
+const day = config.manual && /^\\d{4}-\\d{2}-\\d{2}$/.test(requested || '') ? requested : minusDays(clock.local_date, 1);
+
+const due = config.manual || (settings.slack_alerts && clock.local_hour >= settings.alerts_hour);
+const fresh = Boolean(clock.data_through) && clock.data_through >= day;
+
+return [{ json: {
+  due, manual: config.manual, day, report_date: day, fresh, channel: settings.slack_channel.trim(),
+  rules: alertRules(settings, watchlist), settings, warnings: [...warnings, ...watchlist.warnings], clock,
+} }];`;
+
+const ALERTS_MESSAGES_CODE = `${LIB('pulse.js')}
+${LIB('alerts.js')}
+// One Slack message per alert to post. Every number comes from run_alerts().
+const d = $('Decide').first().json;
+const result = $input.first().json;
+const detail = runDetail(result, d.warnings);
+const messages = alertMessages(result, d.channel);
+if (!messages.length) return [{ json: { has_post: false, status: 'sent', detail: { ...detail, posted: 0 } } }];
+return messages.map((m) => ({ json: { has_post: true, ...m } }));`;
+
+const ALERTS_REPLIES_CODE = `${LIB('pulse.js')}
+${LIB('alerts.js')}
+// What Slack said about each post (Slack answers HTTP 200 with ok: false on errors like not_in_channel).
+const d = $('Decide').first().json;
+const result = $('Check alerts').first().json;
+const messages = $('Build messages').all().map((i) => i.json);
+const replies = $input.all().map((i) => i.json);
+const r = readPostReplies(messages, replies);
+return [{ json: { ...r, detail: { ...runDetail(result, d.warnings), channel: d.channel, posted: r.posted, failed: r.failed, errors: r.errors } } }];`;
+
+function buildAlertsWorkflow(env) {
+  const b = builder('watchlist-alerts');
+  const x = (col) => col * 240;
+  const y = 300;
+  const low = 520;
+  const runId = "$('Claim run').first().json.run_id";
+  const finish = (status, detail) => `={{ JSON.stringify({ p_run_id: ${runId}, p_status: ${status}, p_detail: ${detail} }) }}`;
+
+  const nodes = [
+    b.node('Every hour', 'n8n-nodes-base.scheduleTrigger', 1.2, [x(0), y - 110], {
+      rule: { interval: [{ field: 'cronExpression', expression: '2 * * * *' }] },
+    }),
+    b.node('Run now', 'n8n-nodes-base.webhook', 2, [x(0), y + 110], {
+      httpMethod: 'POST', path: ALERTS_WEBHOOK, authentication: 'headerAuth', responseMode: 'onReceived', options: {},
+    }, { webhookId: nodeId('watchlist-alerts', 'webhook') }),
+    b.code('Config', [x(1), y], configCode(env, null)),
+    b.node('Read settings', 'n8n-nodes-base.httpRequest', 4.2, [x(2), y], {
+      method: 'GET',
+      url: "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $('Config').first().json.sheet_id + '/values/Settings!A2:B50' }}",
+      authentication: 'predefinedCredentialType',
+      nodeCredentialType: 'googleSheetsOAuth2Api',
+      options: {},
+    }),
+    b.node('Read watchlist', 'n8n-nodes-base.httpRequest', 4.2, [x(3), y], {
+      method: 'GET',
+      url: "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $('Config').first().json.sheet_id + '/values/Watchlist!A2:E1000' }}",
+      authentication: 'predefinedCredentialType',
+      nodeCredentialType: 'googleSheetsOAuth2Api',
+      options: {},
+    }, { onError: 'continueRegularOutput' }), // no Watchlist tab: watch everything with the Settings tab limits
+    b.rpc('Store clock', [x(4), y], 'store_clock', '={{ JSON.stringify({}) }}'),
+    b.code('Decide', [x(5), y], ALERTS_DECIDE_CODE),
+    b.ifTrue('Due?', [x(6), y], '={{ $json.due }}'),
+    b.rpc('Claim run', [x(7), y], 'claim_report_run',
+      "={{ JSON.stringify({ p_kind: 'alerts', p_report_date: $('Decide').first().json.report_date, p_manual: $('Decide').first().json.manual }) }}"),
+    b.ifTrue('Claimed?', [x(8), y], '={{ $json.claimed }}'),
+    b.ifTrue('Data in?', [x(9), y], "={{ $('Decide').first().json.fresh }}"),
+    b.rpc('Mark held', [x(10), low], 'finish_report_run',
+      finish("'held'", "{ reason: 'data not in yet', data_through: $('Decide').first().json.clock.data_through }")),
+    b.rpc('Check alerts', [x(10), y], 'run_alerts',
+      "={{ JSON.stringify({ p_day: $('Decide').first().json.day, p_rules: $('Decide').first().json.rules }) }}"),
+    b.code('Build messages', [x(11), y], ALERTS_MESSAGES_CODE),
+    b.ifTrue('Anything to post?', [x(12), y], '={{ $json.has_post }}'),
+    b.rpc('Mark done, nothing new', [x(13), low], 'finish_report_run', finish('$json.status', '$json.detail')),
+    b.node('Post to Slack', 'n8n-nodes-base.httpRequest', 4.2, [x(13), y], {
+      method: 'POST',
+      url: 'https://slack.com/api/chat.postMessage',
+      authentication: 'predefinedCredentialType',
+      nodeCredentialType: 'slackApi',
+      sendBody: true,
+      specifyBody: 'json',
+      jsonBody: '={{ JSON.stringify($json.post) }}',
+      options: { timeout: 30000 },
+    }, { onError: 'continueRegularOutput' }), // one reply per alert, failures included
+    b.code('Read Slack replies', [x(14), y], ALERTS_REPLIES_CODE),
+    b.rpc('Record posts', [x(15), y], 'alerts_posted', '={{ JSON.stringify({ p_results: $json.results }) }}'),
+    b.rpc('Mark done', [x(16), y], 'finish_report_run',
+      finish("$('Read Slack replies').first().json.status", "$('Read Slack replies').first().json.detail")),
+  ];
+
+  const connections = {
+    'Every hour': link('Config'),
+    'Run now': link('Config'),
+    Config: link('Read settings'),
+    'Read settings': link('Read watchlist'),
+    'Read watchlist': link('Store clock'),
+    'Store clock': link('Decide'),
+    Decide: link('Due?'),
+    'Due?': branch(['Claim run'], []),
+    'Claim run': link('Claimed?'),
+    'Claimed?': branch(['Data in?'], []),
+    'Data in?': branch(['Check alerts'], ['Mark held']),
+    'Check alerts': link('Build messages'),
+    'Build messages': link('Anything to post?'),
+    'Anything to post?': branch(['Post to Slack'], ['Mark done, nothing new']),
+    'Post to Slack': link('Read Slack replies'),
+    'Read Slack replies': link('Record posts'),
+    'Record posts': link('Mark done'),
+  };
+
+  return { name: ALERTS_NAME, nodes, connections, settings: { executionOrder: 'v1' } };
+}
+
+// ---------------------------------------------------------------- Slack button clicks
+
+function actionsConfigCode(env) {
+  const settings = {
+    supabase_url: env.SUPABASE_URL.replace(/\/+$/, ''),
+    signing_secret: env.SLACK_SIGNING_SECRET || SIGNING_SECRET_PLACEHOLDER,
+  };
+  return `// Fixed settings for this workflow. Generated by scripts/build-workflows.js.
+// The raw request body (binary) is passed on: the Slack signature is checked against it.
+return [{ json: ${JSON.stringify(settings, null, 2)}, binary: $input.first().binary }];`;
+}
+
+const ACTIONS_READ_REQUEST_CODE = `// Slack signs every request it sends. Rebuild the signed text so the next step can check it.
+const request = $('Slack button').first();
+const headers = request.json.headers || {};
+const timestamp = headers['x-slack-request-timestamp'] || '';
+const signature = headers['x-slack-signature'] || '';
+
+const binaryKey = Object.keys($input.first().binary || {})[0];
+const raw = binaryKey ? (await this.helpers.getBinaryDataBuffer(0, binaryKey)).toString('utf8') : '';
+
+const payloadText = request.json.body && request.json.body.payload;
+const ageSeconds = Math.abs(Date.now() / 1000 - Number(timestamp));
+let payload = null;
+try { payload = payloadText ? JSON.parse(payloadText) : null; } catch (err) { payload = null; }
+
+return [{ json: {
+  base_string: 'v0:' + timestamp + ':' + raw,
+  signature,
+  has_raw_body: raw.length > 0,
+  fresh: Number.isFinite(ageSeconds) && ageSeconds < 300, // refuse replays older than 5 minutes
+  payload,
+} }];`;
+
+const ACTIONS_READ_CLICK_CODE = `${LIB('pulse.js')}
+${LIB('alerts.js')}
+// Which button, on which alert, clicked by whom.
+return [{ json: readSlackAction($('Read Slack request').first().json.payload) }];`;
+
+const ACTIONS_UPDATE_CODE = `${LIB('pulse.js')}
+${LIB('alerts.js')}
+// Swap the buttons for what happened, so nobody clicks twice.
+return [{ json: { body: resolvedMessage($('Read click').first().json, $input.first().json) } }];`;
+
+function buildActionsWorkflow(env) {
+  const b = builder('slack-actions');
+  const x = (col) => col * 240;
+  const y = 300;
+  const click = "$('Read click').first().json";
+
+  const nodes = [
+    b.node('Slack button', 'n8n-nodes-base.webhook', 2, [x(0), y], {
+      httpMethod: 'POST',
+      path: ACTIONS_WEBHOOK,
+      responseMode: 'onReceived', // Slack needs an answer within 3 seconds
+      options: { rawBody: true }, // needed to check Slack's signature
+    }, { webhookId: nodeId('slack-actions', 'webhook') }),
+    b.code('Config', [x(1), y], actionsConfigCode(env)),
+    b.code('Read Slack request', [x(2), y], ACTIONS_READ_REQUEST_CODE),
+    b.node('Sign request', 'n8n-nodes-base.crypto', 1, [x(3), y], {
+      action: 'hmac',
+      type: 'SHA256',
+      value: '={{ $json.base_string }}',
+      dataPropertyName: 'expected_signature',
+      secret: "={{ $('Config').first().json.signing_secret }}",
+      encoding: 'hex',
+    }),
+    b.ifTrue('Genuine Slack request?', [x(4), y],
+      "={{ $json.fresh && $json.has_raw_body && ('v0=' + $json.expected_signature) === $json.signature }}"),
+    b.code('Read click', [x(5), y], ACTIONS_READ_CLICK_CODE),
+    b.ifTrue('Alert button?', [x(6), y], '={{ $json.ok }}'),
+    b.rpc('Resolve alert', [x(7), y], 'resolve_alert',
+      `={{ JSON.stringify({ p_alert_id: ${click}.alert_id, p_action: ${click}.action, p_by: ${click}.by }) }}`),
+    b.code('Build update', [x(8), y], ACTIONS_UPDATE_CODE),
+    b.node('Update Slack message', 'n8n-nodes-base.httpRequest', 4.2, [x(9), y], {
+      method: 'POST',
+      url: 'https://slack.com/api/chat.update',
+      authentication: 'predefinedCredentialType',
+      nodeCredentialType: 'slackApi',
+      sendBody: true,
+      specifyBody: 'json',
+      jsonBody: '={{ JSON.stringify($json.body) }}',
+      options: {},
+    }, { onError: 'continueRegularOutput' }),
+  ];
+
+  const connections = {
+    'Slack button': link('Config'),
+    Config: link('Read Slack request'),
+    'Read Slack request': link('Sign request'),
+    'Sign request': link('Genuine Slack request?'),
+    'Genuine Slack request?': branch(['Read click'], []),
+    'Read click': link('Alert button?'),
+    'Alert button?': branch(['Resolve alert'], []),
+    'Resolve alert': link('Build update'),
+    'Build update': link('Update Slack message'),
+  };
+
+  return { name: ACTIONS_NAME, nodes, connections, settings: { executionOrder: 'v1' } };
+}
+
 // ---------------------------------------------------------------- deploy
 
 function neededCredential(n) {
   if (n.parameters.authentication === 'predefinedCredentialType') return n.parameters.nodeCredentialType;
   if (n.parameters.authentication === 'headerAuth') return 'httpHeaderAuth';
+  return null;
+}
+
+/** This project's own credentials, created from .env the first time. */
+function ownCredential(env, type) {
+  if (type === 'httpHeaderAuth') {
+    return { name: 'Shelf Analyst webhook secret', type, data: { name: 'x-webhook-secret', value: env.SHELF_WEBHOOK_SECRET } };
+  }
+  if (type === 'slackApi') return { name: 'Shelf Analyst Slack bot', type, data: { accessToken: env.SLACK_BOT_TOKEN } };
   return null;
 }
 
@@ -384,21 +628,22 @@ async function deploy(env, workflows, activate) {
     googleSheetsOAuth2Api: env.N8N_CRED_SHEETS,
   });
 
-  // This project's own webhook secret: reuse it from our workflows, or create it once.
-  const needsSecret = workflows.some((w) => w.nodes.some((n) => neededCredential(n) === 'httpHeaderAuth'));
-  if (needsSecret) {
+  // This project's own credentials: reuse them from our workflows, or create them once.
+  const ownTypes = ['httpHeaderAuth', 'slackApi']
+    .filter((type) => workflows.some((w) => w.nodes.some((n) => neededCredential(n) === type)));
+  if (ownTypes.length) {
     for (const w of existing) {
       const full = await api('GET', `/workflows/${w.id}`);
-      const found = full.nodes.map((n) => n.credentials && n.credentials.httpHeaderAuth).find(Boolean);
-      if (found) { creds.httpHeaderAuth = found; break; }
+      for (const type of ownTypes) {
+        const found = full.nodes.map((n) => n.credentials && n.credentials[type]).find(Boolean);
+        if (found && !creds[type]) creds[type] = found;
+      }
     }
-    if (!creds.httpHeaderAuth) {
-      const created = await api('POST', '/credentials', {
-        name: 'Shelf Analyst webhook secret', type: 'httpHeaderAuth',
-        data: { name: 'x-webhook-secret', value: env.SHELF_WEBHOOK_SECRET },
-      });
-      creds.httpHeaderAuth = { id: created.id, name: created.name };
-      console.log('Created credential "Shelf Analyst webhook secret".');
+    for (const type of ownTypes) {
+      if (creds[type]) continue;
+      const created = await api('POST', '/credentials', ownCredential(env, type));
+      creds[type] = { id: created.id, name: created.name };
+      console.log(`Created credential "${created.name}".`);
     }
   }
 
@@ -430,6 +675,7 @@ function writePublicCopy(env, wf, file) {
     SUPABASE_URL: 'https://YOUR-PROJECT.supabase.co',
     CONFIG_SHEET_ID: 'YOUR-CONFIG-SHEET-ID',
     N8N_BASE_URL: 'https://YOUR-N8N-DOMAIN',
+    SLACK_SIGNING_SECRET: SIGNING_SECRET_PLACEHOLDER,
   };
   for (const [key, placeholder] of Object.entries(placeholders)) {
     const value = (env[key] || '').replace(/\/+$/, '');
@@ -450,10 +696,15 @@ async function main() {
   const built = [
     ['daily-pulse', buildPulseWorkflow(env)],
     ['weekly-report', buildWeeklyWorkflow(env)],
+    ['watchlist-alerts', buildAlertsWorkflow(env)],
+    ['slack-actions', buildActionsWorkflow(env)],
   ].filter(([slug]) => !only || only.split(',').includes(slug));
   for (const [slug, wf] of built) writePublicCopy(env, wf, path.join(OUT_DIR, `${slug}.json`));
   if (doDeploy) {
     requireEnv(env, ['N8N_BASE_URL', 'N8N_API_KEY', 'N8N_CRED_SUPABASE', 'N8N_CRED_OPENAI', 'N8N_CRED_GMAIL', 'N8N_CRED_SHEETS', 'SHELF_WEBHOOK_SECRET']);
+    if (built.some(([slug]) => slug === 'watchlist-alerts' || slug === 'slack-actions')) {
+      requireEnv(env, ['SLACK_BOT_TOKEN', 'SLACK_SIGNING_SECRET']);
+    }
     await deploy(env, built.map(([, wf]) => wf), activate);
   }
 }
@@ -465,4 +716,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { PULSE_WEBHOOK, WEEKLY_WEBHOOK };
+module.exports = { PULSE_WEBHOOK, WEEKLY_WEBHOOK, ALERTS_WEBHOOK, ACTIONS_WEBHOOK };

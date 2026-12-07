@@ -1,0 +1,38 @@
+{
+  "display_information": {
+    "name": "Shelf Analyst",
+    "description": "Stock and sales alerts for your store, with answers to your questions.",
+    "background_color": "#2f5d50"
+  },
+  "features": {
+    "bot_user": {
+      "display_name": "Shelf Analyst",
+      "always_online": true
+    },
+    "app_home": {
+      "home_tab_enabled": false,
+      "messages_tab_enabled": true,
+      "messages_tab_read_only_enabled": false
+    }
+  },
+  "oauth_config": {
+    "scopes": {
+      "bot": [
+        "chat:write",
+        "app_mentions:read",
+        "channels:history",
+        "groups:history",
+        "im:history"
+      ]
+    }
+  },
+  "settings": {
+    "interactivity": {
+      "is_enabled": true,
+      "request_url": "https://YOUR-N8N-DOMAIN/webhook/shelf-slack-actions"
+    },
+    "org_deploy_enabled": false,
+    "socket_mode_enabled": false,
+    "token_rotation_enabled": false
+  }
+}

@@ -16,10 +16,18 @@ const SETTINGS = [
     help: 'Day the weekly report goes out. It covers the 7 days before that day.' },
   { key: 'weekly_report_hour', label: 'Weekly report hour', type: 'hour', default: 8,
     help: 'Hour it goes out, in store time (0 to 23).' },
+  { key: 'slack_alerts', label: 'Slack alerts', type: 'onoff', default: 'on',
+    help: 'on: check yesterday every morning and post stock and sales alerts to Slack. off: stop them.' },
+  { key: 'slack_channel', label: 'Slack alerts channel', type: 'text', default: '#shelf-alerts',
+    help: 'Where alerts go, like #shelf-alerts. Invite the app to the channel first: type /invite @Shelf Analyst in it.' },
+  { key: 'alerts_hour', label: 'Alerts hour', type: 'hour', default: 6,
+    help: 'Hour the daily check runs, in store time (0 to 23). It looks at yesterday.' },
+  { key: 'alert_change_pct', label: 'Alert at % change', type: 'number', default: 50, min: 10, max: 1000,
+    help: 'Flag a product when yesterday\'s units were this % above or below its usual for that weekday (the same weekday over the last 4 weeks). Moves small enough to be normal day-to-day ups and downs are never flagged. Change it per product on the Watchlist tab.' },
   { key: 'low_stock_days', label: 'Low stock days', type: 'number', default: 14, min: 1, max: 120,
-    help: 'Flag products with fewer days of stock left than this, at their recent pace of sales.' },
+    help: 'Flag products with fewer days of stock left than this, at their recent pace of sales (reports and alerts). Change it per product on the Watchlist tab.' },
   { key: 'model_daily', label: 'AI model, daily', type: 'text', default: 'gpt-5.4-nano',
-    help: 'OpenAI model for the daily pulse and alerts (short, frequent, cheap).' },
+    help: 'OpenAI model for the daily pulse (short, frequent, cheap).' },
   { key: 'model_weekly', label: 'AI model, weekly', type: 'text', default: 'gpt-5.4-mini',
     help: 'OpenAI model for the weekly report and Slack questions (longer, more reasoning).' },
 ];
@@ -86,6 +94,47 @@ function parseSettings(rows) {
   return { settings: out, warnings };
 }
 
+// The Watchlist tab: one row per product. Blank cells use the Settings tab.
+const WATCHLIST_HEADER = ['SKU', 'Product', 'Watch', 'Alert at % change', 'Low stock days'];
+
+/** rows: [[sku, product, watch, change %, low stock days], ...] without the header. */
+function parseWatchlist(rows) {
+  const products = [];
+  const warnings = [];
+  for (const r of rows || []) {
+    const sku = String((r && r[0]) || '').trim();
+    if (!sku || sku.toLowerCase() === 'sku') continue;
+    const watchRaw = String(r[2] ?? '').trim().toLowerCase();
+    let watch = true;
+    if (['no', 'off', 'false'].includes(watchRaw)) watch = false;
+    else if (watchRaw && !['yes', 'on', 'true'].includes(watchRaw)) warnings.push(`Watchlist ${sku}: "${r[2]}" is not yes or no, watching it`);
+    const num = (v, min, max, label) => {
+      const t = String(v ?? '').trim().replace(/%$/, '');
+      if (!t) return null;
+      const n = Number(t);
+      if (Number.isFinite(n) && n >= min && n <= max) return n;
+      warnings.push(`Watchlist ${sku}: ${label} "${v}" is not a number from ${min} to ${max}, using the Settings tab`);
+      return null;
+    };
+    products.push({
+      sku,
+      watch,
+      change_pct: num(r[3], 10, 1000, 'alert at % change'),
+      low_stock_days: num(r[4], 1, 120, 'low stock days'),
+    });
+  }
+  return { products, warnings };
+}
+
+/** What shelf.run_alerts() needs: the Settings tab limits plus the Watchlist tab rows. */
+function alertRules(settings, watchlist) {
+  return {
+    change_pct: settings.alert_change_pct,
+    low_stock_days: settings.low_stock_days,
+    products: (watchlist && watchlist.products) || [],
+  };
+}
+
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { SETTINGS, WEEKDAY_NAMES, parseSettings };
+  module.exports = { SETTINGS, WEEKDAY_NAMES, WATCHLIST_HEADER, parseSettings, parseWatchlist, alertRules };
 }

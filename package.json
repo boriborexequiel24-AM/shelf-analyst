@@ -8,6 +8,7 @@
     "generate": "node generator/cli.js",
     "load": "node scripts/load-supabase.js",
     "setup-sheet": "node scripts/setup-sheet.js",
+    "slack-manifest": "node scripts/slack-manifest.js",
     "eval-pulse": "node scripts/eval-pulse.js",
     "eval-weekly": "node scripts/eval-weekly.js",
     "build": "node scripts/build-workflows.js",
