@@ -148,7 +148,9 @@ function computeGroundTruth(ds) {
   );
 
   // BFCM: the Friday-Monday promo inside the window, vs the 28 days before it.
-  const bfcmDays = [...new Set(ds.orders.filter((o) => o.discount_code === 'BFCM25').map((o) => o._day))].sort();
+  // The most recent BFCM: once the history runs past a year there can be two.
+  const allBfcmDays = [...new Set(ds.orders.filter((o) => o.discount_code === 'BFCM25').map((o) => o._day))].sort();
+  const bfcmDays = allBfcmDays.filter((d) => daysBetween(d, allBfcmDays[allBfcmDays.length - 1]) <= 3);
   let bfcm = null;
   if (bfcmDays.length) {
     const period = { from: bfcmDays[0], to: bfcmDays[bfcmDays.length - 1] };

@@ -234,6 +234,26 @@ describe('generator', () => {
     assert.equal(JSON.stringify(a.inventory), JSON.stringify(b.inventory));
   });
 
+  test('the gentle cleanser is the only product that ever runs out', () => {
+    const skus = new Set(ctx.ds.inventory.filter((s) => s.available === 0).map((s) => s._sku));
+    assert.deepEqual([...skus], ['HS-CLN-GEL']);
+  });
+
+  test('a later end date keeps the history and the storylines exactly the same', () => {
+    const { generate } = require('../generator/generate');
+    const { computeGroundTruth } = require('../generator/truth');
+    const later = generate({ endDate: '2027-02-15' });
+    const upTo = (rows, key = '_day') => JSON.stringify(rows.filter((r) => r[key] <= ctx.truth.window.to));
+    assert.equal(upTo(later.orders), JSON.stringify(ctx.ds.orders));
+    assert.equal(upTo(later.orderLines), JSON.stringify(ctx.ds.orderLines));
+    assert.equal(upTo(later.refundLines), JSON.stringify(ctx.ds.refundLines));
+    assert.equal(upTo(later.inventory, 'snapshot_date'), JSON.stringify(ctx.ds.inventory));
+    const s = computeGroundTruth(later).storylines;
+    assert.deepEqual(s.cleanserStockout, ctx.truth.storylines.cleanserStockout);
+    assert.deepEqual(s.nightCreamPriceIncrease, ctx.truth.storylines.nightCreamPriceIncrease);
+    assert.equal(s.bfcm.from, ctx.truth.storylines.bfcm.from);
+  });
+
   test('customers are fake: every email is on example.com', () => {
     assert.ok(ctx.ds.customers.every((c) => c.email.endsWith('@example.com')));
   });

@@ -3,9 +3,12 @@
 
 const { createRng } = require('./rng');
 const { STORE, CATALOG } = require('./catalog');
-const { addDays, weekday, dayOfYear, localToUtcIso, todayIn, thanksgiving, parseDay } = require('./dates');
+const { addDays, daysBetween, weekday, dayOfYear, localToUtcIso, todayIn, thanksgiving, parseDay } = require('./dates');
 
-const DAYS = 365;
+// The demo history always starts here, so every storyline lands on the same
+// calendar dates (and seasons). The simulation simply runs on to the end date.
+const DEMO_START = '2025-12-07';
+const YEAR = 365;
 const DEFAULT_SEED = 1207;
 
 // Day indexes (0 = first day of the window) where storylines happen.
@@ -82,8 +85,12 @@ function calendar(day) {
 function generate(options = {}) {
   const seed = options.seed ?? DEFAULT_SEED;
   const tz = options.timezone ?? STORE.timezone;
+  const startDay = DEMO_START;
   const endDay = options.endDate ?? addDays(todayIn(tz), -1);
-  const startDay = addDays(endDay, -(DAYS - 1));
+  const days = daysBetween(startDay, endDay) + 1;
+  if (days < YEAR) {
+    throw new Error(`End date must be on or after ${addDays(startDay, YEAR - 1)} (a full year of history).`);
+  }
   const rng = createRng(seed);
 
   // ------------------------------------------------------------ catalog
@@ -130,7 +137,7 @@ function generate(options = {}) {
   function itemWeight(it, i, doy) {
     if (it.launchDay !== null && i < it.launchDay) return 0;
     let w = it.weight * seasonFactor(it.season, doy);
-    if (it.hero) w *= 1 + 0.6 * (i / (DAYS - 1));
+    if (it.hero) w *= 1 + 0.6 * (Math.min(i / (YEAR - 1), 2));
     if (it.sku === STORY.nightCreamSku && i >= STORY.priceIncreaseDay) {
       w *= 1 - 0.4 * Math.min(1, (i - STORY.priceIncreaseDay) / 21);
     }
@@ -143,16 +150,25 @@ function generate(options = {}) {
     const doy = dayOfYear(day);
     const weights = items.map((it) => itemWeight(it, i, doy));
     const total = weights.reduce((a, b) => a + b, 0);
-    const orders = BASE_ORDERS_PER_DAY * (1 + 0.55 * (i / (DAYS - 1)));
+    const orders = BASE_ORDERS_PER_DAY * (1 + 0.55 * (Math.min(i / (YEAR - 1), 2)));
     const lines = orders * 1.52 * 1.1;
-    return Object.fromEntries(items.map((it, k) => [it.sku, (lines * weights[k]) / total]));
+    const est = Object.fromEntries(items.map((it, k) => [it.sku, (lines * weights[k]) / total]));
+    // New customers add the hero serum on top of their basket (see the order loop).
+    est[STORY.heroSku] += orders * 0.85 * (0.45 + 0.15 * (Math.min(i / (YEAR - 1), 2)));
+    return est;
   }
 
-  function avgRecentUnits(it, i, fallback) {
-    const from = Math.max(0, i - 28);
+  function avgRecentUnits(it, i, fallback, days = 28) {
+    const from = Math.max(0, i - days);
     const span = it.sold.slice(from, i);
     if (span.length < 7) return fallback;
     return span.reduce((a, b) => a + b, 0) / span.length;
+  }
+
+  // Planning pace: the faster of the last 4 weeks and the last week, so rising
+  // seasonal demand gets reordered in time.
+  function demandEstimate(it, i, fallback) {
+    return Math.max(avgRecentUnits(it, i, fallback, 28), avgRecentUnits(it, i, fallback, 7));
   }
 
   const opening = expectedDailyUnits(0);
@@ -166,10 +182,10 @@ function generate(options = {}) {
   const inventory = [];
   let orderNumber = ID.firstOrderNumber;
 
-  for (let i = 0; i < DAYS; i += 1) {
+  for (let i = 0; i < days; i += 1) {
     const day = addDays(startDay, i);
     const doy = dayOfYear(day);
-    const t = i / (DAYS - 1);
+    const t = Math.min(i / (YEAR - 1), 2);
     const cal = calendar(day);
 
     // Start of day: deliveries, then storyline events.
@@ -178,11 +194,36 @@ function generate(options = {}) {
         it.stock += it.po.qty;
         it.po = null;
       }
+      if (it.holidayPo && it.holidayPo.arrive === i) {
+        it.stock += it.holidayPo.qty;
+        it.holidayPo = null;
+      }
+    }
+    // Like any real brand, stock up ahead of BFCM: ordered 24 days before
+    // Thanksgiving, landing 12 days before it, sized for the rush.
+    if (day === addDays(thanksgiving(parseDay(day).y), -24)) {
+      for (const it of items) {
+        if (it.launchDay !== null && i < it.launchDay) continue;
+        it.holidayPo = { arrive: i + 12, qty: Math.round(demandEstimate(it, i, 1) * 40) };
+      }
     }
     const cleanser = bySku[STORY.cleanserSku];
     if (i === STORY.cleanserSupplierDelayDay) {
+      // Leave just enough stock for the demand expected over the next N days,
+      // so it runs out on about the same day whatever the season.
       cleanser.po = null;
-      cleanser.stock = Math.round(avgRecentUnits(cleanser, i, 10) * STORY.cleanserCoverAtDelay);
+      const modelled = (from, to) => {
+        let sum = 0;
+        for (let k = from; k < to; k += 1) {
+          const d = addDays(startDay, k);
+          sum += expectedDailyUnits(k)[cleanser.sku] * WEEKDAY_FACTOR[weekday(d)] * calendar(d).factor;
+        }
+        return sum;
+      };
+      // Correct the model by how actual sales compared with it over the last 4 weeks.
+      const actual28 = cleanser.sold.slice(i - 28, i).reduce((a, b) => a + b, 0);
+      const bias = actual28 / modelled(i - 28, i);
+      cleanser.stock = Math.round(modelled(i, i + STORY.cleanserCoverAtDelay) * bias);
     }
     if (i === STORY.priceIncreaseDay) {
       const nc = bySku[STORY.nightCreamSku];
@@ -286,15 +327,18 @@ function generate(options = {}) {
         orderLines.push(line);
 
         // A few lines come back 5-25 days later (only if that day is inside the window).
+        // Every random draw happens before the window check, and the refund ID comes
+        // from the line ID, so a later end date never changes the earlier history.
         if (rng.chance(cal.bfcm ? 0.05 : 0.03)) {
           const after = rng.int(5, 25);
-          if (i + after < DAYS) {
+          const [rh, rm, rs] = [rng.int(9, 17), rng.int(0, 59), rng.int(0, 59)];
+          if (i + after < days) {
             const refundDay = addDays(day, after);
             refundLines.push({
-              id: ID.refund + refundLines.length + 1,
+              id: ID.refund + (line.id - ID.line),
               order_id: orderId,
               order_line_id: line.id,
-              created_at: localToUtcIso(refundDay, rng.int(9, 17), rng.int(0, 59), rng.int(0, 59), tz),
+              created_at: localToUtcIso(refundDay, rh, rm, rs, tz),
               quantity: qty,
               amount: (gross - disc) / 100,
               _day: refundDay,
@@ -332,13 +376,18 @@ function generate(options = {}) {
     const expected = i < 7 ? expectedDailyUnits(i) : null;
     for (const it of items) {
       if (it.launchDay !== null && i < it.launchDay) continue;
-      const avg = avgRecentUnits(it, i + 1, expected ? expected[it.sku] : 1);
-      if (!it.po && it.stock < avg * 20) {
+      const pace = demandEstimate(it, i + 1, expected ? expected[it.sku] : 1);
+      if (!it.po && it.stock < pace * 24) {
         let arrive = i + 12;
+        let qty = Math.max(40, Math.round(pace * 60));
         const delayed =
           it.sku === STORY.cleanserSku && i >= STORY.cleanserSupplierDelayDay && i < STORY.cleanserRestockDay;
-        if (delayed) arrive = STORY.cleanserRestockDay;
-        it.po = { arrive, qty: Math.max(40, Math.round(avg * 60)) };
+        if (delayed) {
+          // The delayed shipment is sized on normal demand, not on the stockout's zero-sales days.
+          arrive = STORY.cleanserRestockDay;
+          qty = Math.round(expectedDailyUnits(i)[it.sku] * 60);
+        }
+        it.po = { arrive, qty };
       }
       inventory.push({ snapshot_date: day, variant_id: it.variant.id, available: it.stock, _sku: it.sku });
     }
@@ -353,7 +402,7 @@ function generate(options = {}) {
   };
 
   return {
-    meta: { seed, timezone: tz, startDay, endDay, days: DAYS, story: STORY },
+    meta: { seed, timezone: tz, startDay, endDay, days, story: STORY },
     storeSettings,
     products,
     variants,
@@ -365,4 +414,4 @@ function generate(options = {}) {
   };
 }
 
-module.exports = { generate, STORY, DAYS, DEFAULT_SEED };
+module.exports = { generate, STORY, DEMO_START, YEAR, DEFAULT_SEED };

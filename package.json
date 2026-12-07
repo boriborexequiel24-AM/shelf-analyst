@@ -7,6 +7,10 @@
   "scripts": {
     "generate": "node generator/cli.js",
     "load": "node scripts/load-supabase.js",
+    "setup-sheet": "node scripts/setup-sheet.js",
+    "eval-pulse": "node scripts/eval-pulse.js",
+    "build": "node scripts/build-workflows.js",
+    "deploy": "node scripts/build-workflows.js --deploy --activate",
     "test": "node --test \"tests/**/*.test.js\""
   },
   "engines": {
