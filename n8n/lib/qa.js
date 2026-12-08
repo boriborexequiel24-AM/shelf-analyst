@@ -7,7 +7,7 @@
 // scripts it loads pulse.js itself.
 
 const QP = typeof money === 'function'
-  ? { money, signedPct, signedPts, plainPct, count, dayParts, MONTHS, aiCostUsd, tidy, numbersIn }
+  ? { money, signedPct, signedPts, plainPct, count, dayParts, MONTHS, aiCostUsd, tidy, numbersIn, oddCharacters }
   : require('./pulse');
 
 const QA_MAX_ROUNDS = 3; // AI calls per question; the last one must answer
@@ -309,6 +309,11 @@ function checkQaAnswer(answer, toolResults, question, history, store) {
   }
   for (let n = 0; n <= 10; n += 1) allowed.add(n);
   const unknown = QP.numbersIn(answer).filter((n) => !allowed.has(n));
+  // A question asked in another script may get an answer in it: only check Latin-script questions.
+  if (QP.oddCharacters([question || ''], []).length === 0) {
+    const odd = QP.oddCharacters([answer], texts);
+    if (odd.length) unknown.push(`unexpected characters "${odd.join('')}"`);
+  }
   return { ok: unknown.length === 0, unknown };
 }
 

@@ -597,3 +597,39 @@ describe('demo top-up workflow', () => {
     assert.equal(hook.parameters.path, 'shelf-demo-topup');
   });
 });
+
+describe('SHELF_DEMO switch (client deployments)', () => {
+  const B = require('../scripts/build-workflows');
+  const env = (demo) => ({ SUPABASE_URL: 'https://test.supabase.co', CONFIG_SHEET_ID: 'test-sheet', ...(demo === undefined ? {} : { SHELF_DEMO: demo }) });
+
+  test('on by default; off, false, no or 0 turn it off', () => {
+    assert.equal(B.isDemo(env()), true);
+    assert.equal(B.isDemo(env('on')), true);
+    for (const v of ['off', 'false', 'No', ' 0 ']) assert.equal(B.isDemo(env(v)), false, v);
+  });
+
+  test('the emails drop the demo note when it is off', () => {
+    assert.match(B.configCode(env(), 'low'), /"demo": true/);
+    assert.match(B.configCode(env('off'), 'low'), /"demo": false/);
+  });
+
+  test('a client deployment never gets the demo top-up', () => {
+    const built = [['daily-pulse', {}], ['demo-topup', {}], ['health', {}]];
+    const said = [];
+    assert.deepEqual(B.withoutDemoParts(built, env(), (m) => said.push(m)).map(([s]) => s), ['daily-pulse', 'demo-topup', 'health']);
+    assert.deepEqual(B.withoutDemoParts(built, env('off'), (m) => said.push(m)).map(([s]) => s), ['daily-pulse', 'health']);
+    assert.equal(said.length, 1);
+  });
+});
+
+describe('run-now helper', () => {
+  const R = require('../scripts/run-now');
+
+  test('names the right webhook and passes only the option given', () => {
+    assert.deepEqual(R.requestFor('pulse', ['--day', '2026-11-27']), { path: 'shelf-daily-pulse', body: { day: '2026-11-27' } });
+    assert.deepEqual(R.requestFor('weekly', ['--week', '2026-11-23']), { path: 'shelf-weekly-report', body: { week_start: '2026-11-23' } });
+    assert.deepEqual(R.requestFor('health', []), { path: 'shelf-health-check', body: {} });
+    assert.deepEqual(R.requestFor('sync', ['--day', 'x']), { path: 'shelf-shopify-sync', body: {} });
+    assert.throws(() => R.requestFor('nope', []), /Unknown workflow/);
+  });
+});

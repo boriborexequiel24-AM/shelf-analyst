@@ -243,9 +243,26 @@ function collectStrings(value, out) {
  * Every number in the AI's text must be a number from the facts (or that number
  * rounded to a whole number), or a small count like "3 products".
  */
+/**
+ * Letters from another script that slipped into an AI write-up (a model once wrote
+ * "दबressed" for "depressed"). Latin letters, punctuation and currency signs are fine,
+ * and so is any character that appears in the source texts (a product name, say).
+ */
+function oddCharacters(texts, sourceTexts) {
+  const known = new Set([...sourceTexts.join('')]);
+  const odd = new Set();
+  for (const ch of [...texts.join('')]) {
+    const c = ch.codePointAt(0);
+    const fine = c <= 0x24f || (c >= 0x2000 && c <= 0x20cf) || known.has(ch);
+    if (!fine) odd.add(ch);
+  }
+  return [...odd];
+}
+
 function checkNumbers(summary, facts) {
   const allowed = new Set();
-  for (const s of collectStrings(facts, [])) {
+  const sources = collectStrings(facts, []);
+  for (const s of sources) {
     for (const n of numbersIn(s)) {
       allowed.add(n);
       allowed.add(Math.round(n));
@@ -255,6 +272,8 @@ function checkNumbers(summary, facts) {
   const texts = [summary.headline, ...summary.highlights, summary.action || ''];
   const unknown = [];
   for (const t of texts) for (const n of numbersIn(t)) if (!allowed.has(n)) unknown.push(n);
+  const odd = oddCharacters(texts, sources);
+  if (odd.length) unknown.push(`unexpected characters "${odd.join('')}"`);
   return { ok: unknown.length === 0, unknown };
 }
 
@@ -416,7 +435,7 @@ if (typeof module !== 'undefined' && module.exports) {
     PULSE_SCHEMA, PULSE_INSTRUCTIONS, money, signedPct, pulseFacts, pulseRequest, readAiSummary,
     aiCostUsd, checkNumbers, fallbackSummary, renderPulseEmail, tidy,
     // shared with weekly.js (in n8n the two files are pasted into one Code node)
-    signedPts, plainPct, count, dayParts, dayLabel, shortDay, spanLabel, esc, COLORS, table, section, MONTHS,
+    oddCharacters, signedPts, plainPct, count, dayParts, dayLabel, shortDay, spanLabel, esc, COLORS, table, section, MONTHS,
     numbersIn,
   };
 }

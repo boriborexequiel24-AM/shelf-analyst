@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" width="960" height="600" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <title>Shelf Analyst architecture: Shopify data flows into Supabase, where SQL computes every number; n8n workflows turn the numbers into emails and Slack messages, with OpenAI writing only the words</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#5b6770"/>
+    </marker>
+    <style>
+      .box { fill: #ffffff; stroke: #c9d3d0; stroke-width: 1.5; }
+      .core { fill: #eef4f1; stroke: #2f5d50; stroke-width: 2; }
+      .ai { fill: #f6f3ea; stroke: #b9a46a; stroke-width: 1.5; }
+      .side { fill: #f4f6f8; stroke: #c9d3d0; stroke-width: 1.5; stroke-dasharray: 5 4; }
+      .t { font-size: 15px; font-weight: 600; fill: #1f2a30; }
+      .s { font-size: 12.5px; fill: #55616a; }
+      .lab { font-size: 12px; fill: #5b6770; font-weight: 600; letter-spacing: 0.06em; }
+      .line { stroke: #5b6770; stroke-width: 1.5; fill: none; marker-end: url(#arrow); }
+      .dash { stroke: #8a959c; stroke-width: 1.3; fill: none; stroke-dasharray: 5 4; marker-end: url(#arrow); }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="960" height="600" fill="#fbfcfc"/>
+
+  <!-- column labels -->
+  <text x="40" y="38" class="lab">DATA IN</text>
+  <text x="352" y="38" class="lab">NUMBERS (SQL)</text>
+  <text x="664" y="38" class="lab">OUT TO THE OWNER</text>
+
+  <!-- data in -->
+  <rect x="30" y="60" width="250" height="78" rx="10" class="box"/>
+  <text x="48" y="90" class="t">Shopify store</text>
+  <text x="48" y="112" class="s">orders, refunds, products, stock</text>
+
+  <rect x="30" y="178" width="250" height="92" rx="10" class="box"/>
+  <text x="48" y="208" class="t">Shopify sync</text>
+  <text x="48" y="230" class="s">hourly, bulk exports, only what</text>
+  <text x="48" y="248" class="s">changed since the last good run</text>
+
+  <rect x="30" y="306" width="250" height="78" rx="10" class="side"/>
+  <text x="48" y="336" class="t">Demo top-up</text>
+  <text x="48" y="358" class="s">demo only: one new day each night</text>
+
+  <!-- core -->
+  <rect x="340" y="60" width="270" height="334" rx="12" class="core"/>
+  <text x="360" y="92" class="t">Supabase (Postgres)</text>
+  <text x="360" y="118" class="s">Every number comes from a SQL</text>
+  <text x="360" y="136" class="s">function, tested against the demo</text>
+  <text x="360" y="154" class="s">store's own ground truth:</text>
+  <text x="372" y="180" class="s">sales, margin, AOV, returns</text>
+  <text x="372" y="200" class="s">vs last week and 4-week average</text>
+  <text x="372" y="220" class="s">spikes, drops, days of stock</text>
+  <text x="372" y="240" class="s">8 tools for Slack questions</text>
+  <text x="360" y="272" class="s">Plus the bookkeeping that makes</text>
+  <text x="360" y="290" class="s">things happen once: report runs,</text>
+  <text x="360" y="308" class="s">live alerts, question threads,</text>
+  <text x="360" y="326" class="s">sync runs, health incidents.</text>
+  <text x="360" y="360" class="s">"data through" moves only after</text>
+  <text x="360" y="376" class="s">a good sync</text>
+
+  <!-- outputs -->
+  <rect x="664" y="60" width="266" height="66" rx="10" class="box"/>
+  <text x="682" y="88" class="t">Daily pulse</text>
+  <text x="682" y="109" class="s">email, every morning</text>
+
+  <rect x="664" y="140" width="266" height="66" rx="10" class="box"/>
+  <text x="682" y="168" class="t">Weekly report</text>
+  <text x="682" y="189" class="s">email with charts, every Monday</text>
+
+  <rect x="664" y="220" width="266" height="66" rx="10" class="box"/>
+  <text x="682" y="248" class="t">Watchlist alerts</text>
+  <text x="682" y="269" class="s">Slack, Snooze / Mark handled</text>
+
+  <rect x="664" y="300" width="266" height="84" rx="10" class="box"/>
+  <text x="682" y="328" class="t">Slack questions</text>
+  <text x="682" y="349" class="s">"How did serums do last month?"</text>
+  <text x="682" y="367" class="s">answered in the thread</text>
+
+  <!-- AI and config -->
+  <rect x="664" y="430" width="266" height="102" rx="10" class="ai"/>
+  <text x="682" y="460" class="t">OpenAI</text>
+  <text x="682" y="481" class="s">writes the words only; any number</text>
+  <text x="682" y="499" class="s">not in the data means a code-written</text>
+  <text x="682" y="517" class="s">fallback is sent instead</text>
+
+  <rect x="340" y="430" width="270" height="102" rx="10" class="side"/>
+  <text x="360" y="460" class="t">Config Google Sheet</text>
+  <text x="360" y="481" class="s">recipients, hours, channels, limits,</text>
+  <text x="360" y="499" class="s">AI models, and a watchlist row</text>
+  <text x="360" y="517" class="s">per product</text>
+
+  <rect x="30" y="430" width="250" height="102" rx="10" class="box"/>
+  <text x="48" y="460" class="t">Health</text>
+  <text x="48" y="481" class="s">any crash, late data or a report</text>
+  <text x="48" y="499" class="s">that gave up goes to Slack; reports</text>
+  <text x="48" y="517" class="s">hold rather than send old numbers</text>
+
+  <!-- arrows -->
+  <path d="M155,138 L155,176" class="line"/>
+  <path d="M280,224 L338,224" class="line"/>
+  <path d="M280,345 L338,345" class="dash"/>
+  <path d="M610,93 L662,93" class="line"/>
+  <path d="M610,173 L662,173" class="line"/>
+  <path d="M610,253 L662,253" class="line"/>
+  <path d="M610,342 L662,342" class="line"/>
+  <path d="M797,428 L797,386" class="dash"/>
+  <path d="M475,428 L475,396" class="dash"/>
+  <path d="M338,476 L282,476" class="dash"/>
+
+  <text x="30" y="566" class="s">n8n runs every workflow (hourly schedules plus "Run now" webhooks). Solid arrows carry data; dashed ones are config, AI text and demo-only parts.</text>
+</svg>

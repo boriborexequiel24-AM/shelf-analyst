@@ -113,3 +113,32 @@ describe('email', () => {
     for (const p of facts.top_products) assert.ok(email.text.includes(p.product));
   });
 });
+
+describe('letters from another script in an AI write-up', () => {
+  const P = require('../n8n/lib/pulse');
+  const W = require('../n8n/lib/weekly');
+  const Q = require('../n8n/lib/qa');
+
+  test('are caught like an unknown number, so the code-written fallback is used', () => {
+    const facts = { net_sales: '$26,247', product: 'Vitamin C Brightening Serum' };
+    const ok = P.checkNumbers({ headline: 'Promotion week depressed margin, net sales $26,247.', highlights: [], action: '' }, facts);
+    assert.equal(ok.ok, true);
+    const bad = P.checkNumbers({ headline: 'Promotion week दबressed margin.', highlights: [], action: '' }, facts);
+    assert.equal(bad.ok, false);
+    assert.deepEqual(bad.unknown, ['unexpected characters "दब"']);
+    const weekly = W.checkWeeklyNumbers({ headline: 'ok', what_happened: ['Sales rose, 確か'], why: [], what_to_do: [] }, facts);
+    assert.equal(weekly.ok, false);
+  });
+
+  test('accented Latin, typography and characters from the data are fine', () => {
+    assert.deepEqual(P.oddCharacters(['Crème caffè, “quoted”, €5 and 3–4 days'], []), []);
+    assert.deepEqual(P.oddCharacters(['Sold 4 of 抹茶 Mask'], ['抹茶 Mask']), []);
+  });
+
+  test('Slack answers: checked for Latin-script questions only', () => {
+    const bad = Q.checkQaAnswer('Sales rose, दब.', [], 'How did we do?', [], {});
+    assert.equal(bad.ok, false);
+    const asked = Q.checkQaAnswer('売上は好調です。', [], '先週の売上は？', [], {});
+    assert.equal(asked.ok, true);
+  });
+});

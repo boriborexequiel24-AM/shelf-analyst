@@ -12,6 +12,8 @@
     "check-sync": "node scripts/check-sync.js",
     "setup-sheet": "node scripts/setup-sheet.js",
     "slack-manifest": "node scripts/slack-manifest.js",
+    "samples": "node scripts/samples.js",
+    "run-now": "node scripts/run-now.js",
     "eval-pulse": "node scripts/eval-pulse.js",
     "eval-weekly": "node scripts/eval-weekly.js",
     "eval-qa": "node scripts/eval-qa.js",
