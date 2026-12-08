@@ -54,7 +54,7 @@ export default async function ProductPage({ params, searchParams }: Props) {
       <PageHead title={product.title} store={store}>
         <p className="num -mt-2 text-[14px] text-ink-2">
           {product.sku} <span aria-hidden="true">·</span> {product.category} <span aria-hidden="true">·</span> {money(product.price, cur, true)} today{" "}
-          <span aria-hidden="true">·</span> Launched {shortDate(product.launched, 0)}
+          <span aria-hidden="true">·</span> Launched {shortDate(product.launched, Number(store.data_through.slice(0, 4)))}
         </p>
         <PeriodBar query={query} historyStarts={store.history_starts} dataThrough={store.data_through} from={period.from} to={period.to} />
       </PageHead>

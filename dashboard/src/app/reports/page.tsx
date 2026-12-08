@@ -8,8 +8,23 @@ export const metadata = { title: "Reports" };
 
 const isWeekly = (s: Report["summary"]): s is WeeklySummary => !!s && "what_happened" in s;
 
+// One entry per report day (or week): a report sent again by hand, or a test send, would
+// otherwise repeat. The scheduled send wins, since that is the one the owner got; with
+// only manual sends, the latest. Input is newest first and the order is kept.
+function onePerReport(runs: Report[]): Report[] {
+  const chosen = new Map<string, Report>();
+  for (const r of runs) {
+    const key = `${r.kind}:${r.report_date}`;
+    const had = chosen.get(key);
+    if (!had || (had.manual && !r.manual)) chosen.set(key, r);
+  }
+  const keep = new Set(chosen.values());
+  return runs.filter((r) => keep.has(r));
+}
+
 export default async function Reports() {
-  const { store, reports } = await getReports();
+  const { store, reports: sent } = await getReports();
+  const reports = onePerReport(sent);
   const latestWeekly = reports.find((r) => r.kind === "weekly_report" && r.summary);
   const rest = reports.filter((r) => r !== latestWeekly);
 
