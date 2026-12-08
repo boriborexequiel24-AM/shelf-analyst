@@ -61,6 +61,23 @@ Phase 2 (not v1): Meta/Google ad performance, monthly/quarterly review.
 - `n8n/lib/qa.js`: tool schemas (strict), instructions, rounds. The model only sees tool results formatted by code (money, %, points for % metrics, counts, date labels; no internal period names). Up to 3 AI calls (Responses API, `store: false`, reasoning items passed back), unrolled in the workflow; the last call must answer. Every number in the answer must be in the tool results, the question, the thread or the store dates, else a code-written answer from the tool results is sent. Slack shows ":hourglass_flowing_sand: Looking into it..." at once, then that message is replaced with the answer and a "Data through ... | from: tools" line.
 - Model "AI model, weekly" (gpt-5.4-mini) at reasoning effort low: about $0.002 to $0.003 and 5 to 11 seconds per answer. Prompt changes: run `npm run eval-qa` (ten threads, real OpenAI calls, local data) before deploying.
 
+## Shopify sync (workflow "Shelf Analyst | Shopify sync", live on the dev store)
+- Hourly at minute 30 plus "Run now" `POST /webhook/shelf-shopify-sync`. Token from the client credentials grant (`/admin/oauth/access_token`); the app's client ID and secret live in the n8n Custom Auth credential "Shelf Analyst Shopify app" (created on deploy from `SHOPIFY_CLIENT_ID`/`SHOPIFY_CLIENT_SECRET`). Real client stores will need custom distribution + OAuth instead (note for the setup guide).
+- Bulk operations, not paging (paged queries hit Shopify's 1,000-point cost limit at about 3 orders per page): catalog export, then orders updated since an hour before the last good run started (all orders on the first run), polled every 20 s. Refund lines can't be in a bulk export (connection inside a list), so they are read afterwards with `nodes(ids:)`, 4 refunds per request.
+- Migration 008: `sync_begin` (stores shop name/timezone/currency, refuses the Halden Skin demo, one run at a time, a run open 50+ minutes is closed as failed), `sync_catalog` (upserts; stock at sync time becomes the snapshot for the day being synced), `sync_orders` (upserts whole orders; removed lines/refunds go; cost taken from the variant once and kept; lines of deleted products go to a "Removed product" placeholder, id 0), `sync_finish` (only 'ok' moves data_through). Runs are in `shelf.sync_runs`.
+- `n8n/lib/shopify.js`: queries, JSONL parsing, cents math. Orders are dated by `processedAt` (Shopify's reports do; imported orders keep their real date). Test orders skipped. Customers: Shopify ID and created date only.
+- Target schema from `SHOPIFY_SYNC_SCHEMA`: `shelf` for a client, `shelf_dev` for our dev store (created by `npm run dev-schema`, all migrations renamed). The public copy always says `shelf`.
+- Shopify setup lessons (dev store, Dev Dashboard app in a Partner organization):
+  - Order access needs protected customer data, which only comes with custom distribution (the owner verifies their identity with an ID). Client credentials only work for stores in the same organization.
+  - Bulk queries must be switched on in the Dev Dashboard (app Settings > Access requests), and that needs an IP allowlist first (the n8n server's IP, plus ours for local scripts). The docs don't mention the allowlist. Shopify turns it off again after 60 days without a bulk query.
+  - Dev stores rate-limit `orderCreate` ("Too many attempts"), so `dev-orders` spaces orders out and retries. `refundCreate` needs the `@idempotent(key:)` directive in 2026-10.
+  - ShopifyQL (used by `check-sync`) needs `read_reports` and Level 2 protected customer data.
+- A failed run stays open until the 50-minute rule closes it on the next start (phase 7 should close it and alert).
+
+## Demo top-up (workflow "Shelf Analyst | Demo top-up", live, demo deployments only)
+- Migration 007: future demo days wait in `shelf.demo_days` (one jsonb payload per day); `shelf.demo_release_days()` releases every staged day up to store-local yesterday in order and moves data_through (catches up after downtime, refuses gaps and any store but Halden Skin). Workflow runs hourly at minute 0 (before alerts, pulse, weekly). Staged 2026-12-07 to 2028-01-10.
+- `npm run load` stages 400 days after the end by default and resets everything first (alerts and Q&A history too). `npm run load -- --stage-only` only (re)stages the days after the current data_through and changes nothing else.
+
 ## Stack
 n8n, Shopify, Supabase (Postgres), OpenAI (cheaper model for the pulse, stronger for weekly report and Q&A, names in config), Gmail (SMTP option), Slack, Google Sheets (config), QuickChart.
 
@@ -83,7 +100,10 @@ Fictional brand **Halden Skin** (skincare, 25 SKUs). Seeded Node generator in `g
 - `npm run eval-pulse` tries the daily pulse prompt on six days with real OpenAI calls (`--model`, `--days`)
 - `npm run eval-weekly` tries the weekly report prompt on six storyline weeks (`--model`, `--effort`, `--weeks`)
 - `npm run eval-qa` asks the Slack Q&A ten threads of questions with real OpenAI calls (`--model`, `--effort`, `--only 1,2`)
-- `npm run build -- --only=weekly-report` (or `deploy`) limits it to some workflows (slugs: daily-pulse, weekly-report, watchlist-alerts, slack-actions, slack-questions)
+- `npm run build -- --only=weekly-report` (or `deploy`) limits it to some workflows (slugs: daily-pulse, weekly-report, watchlist-alerts, slack-actions, slack-questions, demo-topup, shopify-sync)
+- `npm run dev-schema` writes `data/generated/shelf_dev.sql` (empty copy of the schema for the dev store)
+- `npm run dev-orders` places ~20 test orders (last 14 days, 2 codes, returning customers, 1 refund) on the dev store (`--dry-run`, `--again`)
+- `npm run check-sync` compares Shopify's own totals (ShopifyQL) with the synced schema's `period_summary`
 - `npm run slack-manifest` writes the Slack app manifest with this n8n's URL to `data/generated/slack-app-manifest.json`
 - `.env` values came from the other projects (Real Work Systems): Supabase, n8n, OpenAI. Never print them.
 
@@ -93,6 +113,6 @@ Fictional brand **Halden Skin** (skincare, 25 SKUs). Seeded Node generator in `g
 3. Weekly report (done 2026-12-07: migration 004 run, hosted output identical to the local tests, workflow live and active, real report sent with an AI write-up that passed the number check, about $0.015 per report)
 4. Watchlist alerts (done 2026-12-07: migration 005 run, Slack app "Shelf Analyst" in the "Invoice Approvals" workspace, alerts in `#shelf-alerts`, both workflows live and active. Run now replay of Jul 6 2026 posted the cleanser stockout and SPF low stock, after a first try failed with channel_not_found and the retry picked them up; a rerun stayed quiet; Mark handled clicks passed the signature check and updated the messages. Snooze is tested locally only)
 5. Slack Q&A agent (done 2026-12-07: migration 006 run, events added to the Slack app, workflow live and active. In #shelf-alerts: an @mention, "How did we do last month?" and a follow-up without a mention were answered in the thread by the AI, every number checked, matching the local data, about $0.002 to $0.003 each)
-6. Shopify ingest + dev store proof + demo top-up
+6. Shopify ingest + dev store proof + demo top-up (done 2026-12-08: top-up live since 2026-12-07 and released Dec 7 on its own. Migration 008 run, `shelf_dev` created and exposed in the Data API. Dev store shelf-analyst-dev.myshopify.com (Asia/Manila, PHP), 20 test orders with 2 codes, returning customers and 1 refund. Sync workflow live and active; first good run took 53 s (20 orders, 22 lines, 1 refund line, 17 products, 26 variants, 25 stock rows). `check-sync` for Nov 8 to Dec 7: orders, gross, discounts, returns and net all match Shopify exactly. The refund is dated Dec 8, so returns show from the next day's sync)
 7. Error workflow + stale-data hold
 8. README, sample outputs, Loom script, then the private setup guide

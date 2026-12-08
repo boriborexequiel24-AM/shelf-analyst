@@ -22,7 +22,7 @@ before(async () => {
     env: { ...process.env, SUPABASE_URL: 'https://test.supabase.co', CONFIG_SHEET_ID: 'test-sheet', SLACK_SIGNING_SECRET: STAND_IN_SECRET },
     stdio: 'pipe',
   });
-  for (const slug of ['daily-pulse', 'weekly-report', 'watchlist-alerts', 'slack-actions', 'slack-questions']) {
+  for (const slug of ['daily-pulse', 'weekly-report', 'watchlist-alerts', 'slack-actions', 'slack-questions', 'demo-topup']) {
     wf[slug] = JSON.parse(fs.readFileSync(path.join(WF_DIR, `${slug}.json`), 'utf8'));
   }
   ctx = await createTestDb();
@@ -564,5 +564,36 @@ describe('Slack questions workflow, end to end (Code nodes as built)', () => {
     const text = fs.readFileSync(path.join(WF_DIR, 'slack-questions.json'), 'utf8');
     assert.ok(!text.includes(STAND_IN_SECRET));
     assert.ok(text.includes('YOUR-SLACK-SIGNING-SECRET'));
+  });
+});
+
+describe('demo top-up workflow', () => {
+  const w = () => wf['demo-topup'];
+  const body = (request) => {
+    const node = w().nodes.find((n) => n.name === 'Release days');
+    const expr = node.parameters.jsonBody.replace(/^=\{\{\s*/, '').replace(/\s*\}\}$/, '');
+    return JSON.parse(new Function('$json', `return (${expr});`)({ request }));
+  };
+
+  test('runs at minute 0, before the alerts, the pulse and the weekly report', () => {
+    const cron = (slug) => wf[slug].nodes.find((n) => n.name === 'Every hour').parameters.rule.interval[0].expression;
+    assert.equal(cron('demo-topup'), '0 * * * *');
+    for (const slug of ['watchlist-alerts', 'daily-pulse', 'weekly-report']) {
+      assert.ok(Number(cron(slug).split(' ')[0]) > 0, `${slug} runs after the top-up`);
+    }
+  });
+
+  test('releases up to yesterday by default; Run now may name a day', () => {
+    assert.deepEqual(body({}), {});
+    assert.deepEqual(body({ through: '2026-12-20' }), { p_through: '2026-12-20' });
+    assert.deepEqual(body({ through: 'tomorrow' }), {});
+    const node = w().nodes.find((n) => n.name === 'Release days');
+    assert.match(node.parameters.url, /rpc\/demo_release_days$/);
+  });
+
+  test('Run now needs the webhook secret', () => {
+    const hook = w().nodes.find((n) => n.name === 'Run now');
+    assert.equal(hook.parameters.authentication, 'headerAuth');
+    assert.equal(hook.parameters.path, 'shelf-demo-topup');
   });
 });

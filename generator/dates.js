@@ -75,6 +75,12 @@ function todayIn(tz) {
   return msToDay(now + tzOffsetMinutes(now, tz) * 60000);
 }
 
+/** Store-local calendar day of an ISO UTC timestamp. */
+function localDayOf(iso, tz) {
+  const ms = Date.parse(iso);
+  return msToDay(ms + tzOffsetMinutes(ms, tz) * 60000);
+}
+
 /** US Thanksgiving: fourth Thursday of November. */
 function thanksgiving(year) {
   const nov1 = new Date(Date.UTC(year, 10, 1)).getUTCDay();
@@ -89,6 +95,7 @@ module.exports = {
   weekday,
   dayOfYear,
   localToUtcIso,
+  localDayOf,
   todayIn,
   thanksgiving,
 };

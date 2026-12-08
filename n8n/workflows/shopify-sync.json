@@ -1,0 +1,1225 @@
+{
+  "name": "Shelf Analyst | Shopify sync",
+  "nodes": [
+    {
+      "id": "7e40fa43-aab9-5f72-a10b-4173ffbd6a42",
+      "name": "Every hour",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        190
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "30 * * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ac99a92b-3a1d-5bf4-a303-0f924090be58",
+      "name": "Run now",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        410
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "shelf-shopify-sync",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "webhookId": "7aef72e6-4a7f-5903-a2b0-92a5d647b809"
+    },
+    {
+      "id": "f1f7c6c6-499f-5470-a4b2-6516918a0d93",
+      "name": "Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Shopify sync: the GraphQL the workflow sends and the code that turns Shopify's\n// answers into rows for shelf.sync_catalog() and shelf.sync_orders().\n//\n// The catalog and the orders come from bulk operations (one JSONL file each, no\n// query cost limit, any store size). Child rows in the file point at their parent\n// with __parentId. Refund lines can't be in an order export (Shopify doesn't allow\n// a connection inside a list), so they are read afterwards, a few refunds at a time.\n//\n// Money is the shop's currency (shopMoney). Every amount is summed in cents.\n\nconst SHOPIFY_API_VERSION = '2026-10';\nconst BULK_MAX_CHECKS = 60;       // checks 20 seconds apart: about 20 minutes per export\nconst REFUNDS_PER_REQUEST = 4;    // keeps each refund request under Shopify's 1,000-point query limit\nconst ORDERS_PER_BATCH = 200;     // orders per call to sync_orders\n\nconst SHOP_QUERY = '{ shop { name ianaTimezone currencyCode } }';\n\nconst BULK_RUN_MUTATION = `mutation run($query: String!) {\n  bulkOperationRunQuery(query: $query) { bulkOperation { id status } userErrors { field message } }\n}`;\n\nconst BULK_STATUS_QUERY = `query status($id: ID!) {\n  bulkOperation(id: $id) { id status errorCode objectCount url partialDataUrl }\n}`;\n\nconst CATALOG_EXPORT = `{\n  products {\n    edges { node {\n      id title productType status createdAt\n      variants { edges { node {\n        id sku title price createdAt inventoryQuantity\n        inventoryItem { tracked unitCost { amount } }\n      } } }\n    } }\n  }\n}`;\n\nconst REFUNDS_QUERY = `query refunds($ids: [ID!]!) {\n  nodes(ids: $ids) {\n    ... on Refund {\n      id createdAt\n      order { id }\n      refundLineItems(first: 50) {\n        pageInfo { hasNextPage }\n        nodes { id quantity lineItem { id } subtotalSet { shopMoney { amount } } }\n      }\n    }\n  }\n}`;\n\n/** Orders changed since `since` (ISO time), or every order the app may read when since is empty. */\nfunction ordersExport(since) {\n  const filter = since ? `(query: \"updated_at:>='${new Date(since).toISOString()}'\")` : '';\n  return `{\n  orders${filter} {\n    edges { node {\n      id name createdAt processedAt cancelledAt test displayFinancialStatus discountCodes\n      customer { id createdAt }\n      totalShippingPriceSet { shopMoney { amount } }\n      totalTaxSet { shopMoney { amount } }\n      totalPriceSet { shopMoney { amount } }\n      refunds { id createdAt }\n      lineItems { edges { node {\n        id sku quantity isGiftCard\n        variant { id product { id } }\n        originalUnitPriceSet { shopMoney { amount } }\n        discountAllocations { allocatedAmountSet { shopMoney { amount } } }\n      } } }\n    } }\n  }\n}`;\n}\n\nconst graphqlBody = (query, variables) => (variables ? { query, variables } : { query });\n\n/** 'gid://shopify/Order/5523' -> 5523 */\nfunction gidNum(gid) {\n  const n = Number(String(gid ?? '').split('/').pop());\n  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`Unexpected Shopify ID: ${gid}`);\n  return n;\n}\n\nconst cents = (x) => Math.round(Number(x ?? 0) * 100);\nconst fromCents = (c) => c / 100;\nconst shopCents = (set) => cents(set?.shopMoney?.amount);\n\n/** The data of a GraphQL reply, or an error naming what Shopify said. */\nfunction readGraphql(reply, what = 'Shopify') {\n  if (!reply || typeof reply !== 'object') throw new Error(`${what}: empty reply`);\n  if (Array.isArray(reply.errors) && reply.errors.length) {\n    throw new Error(`${what}: ${reply.errors.map((e) => e.message).join('; ')}`.slice(0, 400));\n  }\n  if (typeof reply.errors === 'string') throw new Error(`${what}: ${reply.errors}`.slice(0, 400));\n  if (!reply.data) throw new Error(`${what}: no data in the reply`);\n  return reply.data;\n}\n\nfunction readShop(reply) {\n  const shop = readGraphql(reply, 'Shop details').shop;\n  return { name: shop.name, timezone: shop.ianaTimezone, currency: shop.currencyCode };\n}\n\nfunction readBulkStart(reply, what) {\n  const r = readGraphql(reply, what).bulkOperationRunQuery;\n  if (r.userErrors?.length) throw new Error(`${what}: ${r.userErrors.map((e) => e.message).join('; ')}`);\n  return { id: r.bulkOperation.id, status: r.bulkOperation.status };\n}\n\n/**\n * Where an export stands after a check. state: 'done' (url may be null: nothing to\n * export), 'wait' (check again), or 'failed' (with the reason).\n */\nfunction readBulkStatus(reply, check, what, maxChecks = BULK_MAX_CHECKS) {\n  const op = readGraphql(reply, what).bulkOperation;\n  if (!op) return { state: 'failed', error: `${what}: Shopify doesn't know this export` };\n  if (op.status === 'COMPLETED') return { state: 'done', url: op.url || null, objects: Number(op.objectCount || 0) };\n  if (['CREATED', 'RUNNING'].includes(op.status)) {\n    if (check + 1 >= maxChecks) return { state: 'failed', error: `${what}: still running after ${maxChecks} checks` };\n    return { state: 'wait', status: op.status, objects: Number(op.objectCount || 0) };\n  }\n  return { state: 'failed', error: `${what}: ${op.status.toLowerCase()}${op.errorCode ? ` (${op.errorCode})` : ''}` };\n}\n\n/** JSONL from a bulk export: one object per line. */\nfunction parseJsonl(text) {\n  return String(text ?? '')\n    .split('\\n')\n    .filter((line) => line.trim())\n    .map((line) => JSON.parse(line));\n}\n\nconst typeOf = (gid) => String(gid).split('/')[3];\n\n/** Rows for sync_catalog. SKUs are made unique: blank ones get one from the variant ID. */\nfunction catalogRows(text) {\n  const products = [];\n  const variants = [];\n  const seen = new Set();\n  for (const row of parseJsonl(text)) {\n    const kind = typeOf(row.id);\n    if (kind === 'Product') {\n      products.push({\n        id: gidNum(row.id),\n        title: row.title,\n        product_type: row.productType || '',\n        is_bundle: /bundle/i.test(row.productType || ''),\n        status: String(row.status || 'ACTIVE').toLowerCase(),\n        created_at: row.createdAt,\n      });\n    } else if (kind === 'ProductVariant') {\n      const id = gidNum(row.id);\n      let sku = String(row.sku || '').trim() || `variant-${id}`;\n      if (seen.has(sku)) sku = `${sku}#${id}`;\n      seen.add(sku);\n      const cost = row.inventoryItem?.unitCost?.amount;\n      variants.push({\n        id,\n        product_id: gidNum(row.__parentId),\n        sku,\n        title: row.title || 'Default Title',\n        price: fromCents(cents(row.price)),\n        cost: cost === undefined || cost === null ? null : fromCents(cents(cost)),\n        created_at: row.createdAt,\n        available: row.inventoryItem?.tracked === false || row.inventoryQuantity === null || row.inventoryQuantity === undefined\n          ? null\n          : Number(row.inventoryQuantity),\n      });\n    }\n  }\n  return { products, variants };\n}\n\n/**\n * Orders from the export, as sync_orders wants them (refunds still to come).\n * Test orders are left out, as Shopify's reports do.\n */\nfunction readOrders(text) {\n  const orders = new Map();\n  const refundIds = [];\n  let testOrders = 0;\n  const rows = parseJsonl(text);\n  for (const row of rows) {\n    if (row.__parentId || typeOf(row.id) !== 'Order') continue;\n    if (row.test) {\n      testOrders += 1;\n      continue;\n    }\n    const digits = String(row.name || '').replace(/\\D/g, '');\n    orders.set(row.id, {\n      id: gidNum(row.id),\n      order_number: digits ? Number(digits.slice(-9)) : 0,\n      // processedAt is the order's real date (imported orders get createdAt = import time); Shopify's reports use it.\n      created_at: row.processedAt || row.createdAt,\n      currency: null, // set below from the store\n      subtotal_cents: 0,\n      discount_cents: 0,\n      total_shipping: fromCents(shopCents(row.totalShippingPriceSet)),\n      total_tax: fromCents(shopCents(row.totalTaxSet)),\n      total_price: fromCents(shopCents(row.totalPriceSet)),\n      discount_code: (row.discountCodes || [])[0] || null,\n      financial_status: String(row.displayFinancialStatus || 'PAID').toLowerCase(),\n      cancelled_at: row.cancelledAt || null,\n      customer: row.customer ? { id: gidNum(row.customer.id), created_at: row.customer.createdAt } : null,\n      lines: [],\n      refunds: [],\n    });\n    for (const r of row.refunds || []) refundIds.push(r.id);\n  }\n  for (const row of rows) {\n    if (!row.__parentId || typeOf(row.id) !== 'LineItem') continue;\n    const order = orders.get(row.__parentId);\n    // Gift cards are money held for later, not sales (Shopify leaves them out of its reports too).\n    if (!order || !(Number(row.quantity) > 0) || row.isGiftCard) continue;\n    const unit = shopCents(row.originalUnitPriceSet);\n    const discount = (row.discountAllocations || []).reduce((s, a) => s + shopCents(a.allocatedAmountSet), 0);\n    order.subtotal_cents += unit * Number(row.quantity);\n    order.discount_cents += discount;\n    order.lines.push({\n      id: gidNum(row.id),\n      product_id: row.variant?.product?.id ? gidNum(row.variant.product.id) : null,\n      variant_id: row.variant?.id ? gidNum(row.variant.id) : null,\n      sku: String(row.sku || '').trim(),\n      quantity: Number(row.quantity),\n      unit_price: fromCents(unit),\n      discount_amount: fromCents(discount),\n    });\n  }\n  const list = [...orders.values()].map(({ subtotal_cents: s, discount_cents: d, ...o }) => ({\n    ...o, subtotal_price: fromCents(s), total_discounts: fromCents(d),\n  }));\n  return { orders: list, refundIds, testOrders };\n}\n\n/** Refund IDs to read, a few per request. */\nfunction refundRequests(refundIds, size = REFUNDS_PER_REQUEST) {\n  const out = [];\n  for (let i = 0; i < refundIds.length; i += size) {\n    out.push({ body: graphqlBody(REFUNDS_QUERY, { ids: refundIds.slice(i, i + size) }) });\n  }\n  return out;\n}\n\n/** Refund lines by order ID, from the replies to refundRequests(). */\nfunction readRefunds(replies) {\n  const byOrder = new Map();\n  for (const reply of replies) {\n    for (const refund of readGraphql(reply, 'Refunds').nodes || []) {\n      if (!refund) continue;\n      if (refund.refundLineItems?.pageInfo?.hasNextPage) {\n        throw new Error(`Refund ${refund.id} has more than 50 lines; the sync doesn't read those yet.`);\n      }\n      const orderId = gidNum(refund.order.id);\n      if (!byOrder.has(orderId)) byOrder.set(orderId, []);\n      for (const line of refund.refundLineItems?.nodes || []) {\n        if (!(Number(line.quantity) > 0)) continue;\n        byOrder.get(orderId).push({\n          id: gidNum(line.id),\n          order_line_id: gidNum(line.lineItem.id),\n          created_at: refund.createdAt,\n          quantity: Number(line.quantity),\n          amount: fromCents(shopCents(line.subtotalSet)),\n        });\n      }\n    }\n  }\n  return byOrder;\n}\n\n/** Orders with their refunds and the store currency, in batches for sync_orders. */\nfunction orderBatches(orders, refundsByOrder, currency, size = ORDERS_PER_BATCH) {\n  const full = orders.map((o) => ({ ...o, currency, refunds: refundsByOrder.get(o.id) || [] }));\n  const out = [];\n  for (let i = 0; i < full.length; i += size) out.push(full.slice(i, i + size));\n  return out;\n}\n\n/** One line for the run record and the Run now reply. */\nfunction syncSummary(detail) {\n  const n = (x) => Number(x || 0).toLocaleString('en-US');\n  const parts = [\n    `${n(detail.orders)} orders`,\n    `${n(detail.lines)} lines`,\n    `${n(detail.refund_lines)} refund lines`,\n    `${n(detail.variants)} variants`,\n  ];\n  if (detail.test_orders) parts.push(`${n(detail.test_orders)} test orders skipped`);\n  if (detail.removed_product_lines) parts.push(`${n(detail.removed_product_lines)} lines of removed products`);\n  return parts.join(', ');\n}\n\nif (typeof module !== 'undefined' && module.exports) {\n  module.exports = {\n    SHOPIFY_API_VERSION, BULK_MAX_CHECKS, REFUNDS_PER_REQUEST, ORDERS_PER_BATCH,\n    SHOP_QUERY, BULK_RUN_MUTATION, BULK_STATUS_QUERY, CATALOG_EXPORT, REFUNDS_QUERY,\n    ordersExport, graphqlBody, gidNum, readGraphql, readShop, readBulkStart, readBulkStatus, parseJsonl,\n    catalogRows, readOrders, refundRequests, readRefunds, orderBatches, syncSummary,\n  };\n}\n\n// Fixed settings for this workflow. Generated by scripts/build-workflows.js.\n// schema: where the store's data goes (shelf for a client; shelf for the dev store next to the demo).\nconst trigger = $input.first().json;\nconst manual = trigger.body !== undefined; // the \"Run now\" webhook has a body; the schedule doesn't\nconst settings = {\n  \"supabase_url\": \"https://YOUR-PROJECT.supabase.co\",\n  \"schema\": \"shelf\",\n  \"shop\": \"YOUR-STORE.myshopify.com\",\n  \"api_version\": null\n};\nreturn [{ json: { ...settings, api_version: SHOPIFY_API_VERSION, manual, request: manual ? (trigger.body || {}) : {} } }];"
+      }
+    },
+    {
+      "id": "a2fc9b6c-c294-5223-aa18-aec2becbb8e1",
+      "name": "Get token",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://' + $('Config').first().json.shop + '/admin/oauth/access_token' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpCustomAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ grant_type: \"client_credentials\" }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "0b701313-054b-55c5-af4e-aa998157247a",
+      "name": "Read shop",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://' + $('Config').first().json.shop + '/admin/api/' + $('Config').first().json.api_version + '/graphql.json' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Shopify-Access-Token",
+              "value": "={{ $('Get token').first().json.access_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ query: \"{ shop { name ianaTimezone currencyCode } }\" }) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "e32e79e6-16a5-52db-a2da-125ecccfd1b5",
+      "name": "Shop details",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Shopify sync: the GraphQL the workflow sends and the code that turns Shopify's\n// answers into rows for shelf.sync_catalog() and shelf.sync_orders().\n//\n// The catalog and the orders come from bulk operations (one JSONL file each, no\n// query cost limit, any store size). Child rows in the file point at their parent\n// with __parentId. Refund lines can't be in an order export (Shopify doesn't allow\n// a connection inside a list), so they are read afterwards, a few refunds at a time.\n//\n// Money is the shop's currency (shopMoney). Every amount is summed in cents.\n\nconst SHOPIFY_API_VERSION = '2026-10';\nconst BULK_MAX_CHECKS = 60;       // checks 20 seconds apart: about 20 minutes per export\nconst REFUNDS_PER_REQUEST = 4;    // keeps each refund request under Shopify's 1,000-point query limit\nconst ORDERS_PER_BATCH = 200;     // orders per call to sync_orders\n\nconst SHOP_QUERY = '{ shop { name ianaTimezone currencyCode } }';\n\nconst BULK_RUN_MUTATION = `mutation run($query: String!) {\n  bulkOperationRunQuery(query: $query) { bulkOperation { id status } userErrors { field message } }\n}`;\n\nconst BULK_STATUS_QUERY = `query status($id: ID!) {\n  bulkOperation(id: $id) { id status errorCode objectCount url partialDataUrl }\n}`;\n\nconst CATALOG_EXPORT = `{\n  products {\n    edges { node {\n      id title productType status createdAt\n      variants { edges { node {\n        id sku title price createdAt inventoryQuantity\n        inventoryItem { tracked unitCost { amount } }\n      } } }\n    } }\n  }\n}`;\n\nconst REFUNDS_QUERY = `query refunds($ids: [ID!]!) {\n  nodes(ids: $ids) {\n    ... on Refund {\n      id createdAt\n      order { id }\n      refundLineItems(first: 50) {\n        pageInfo { hasNextPage }\n        nodes { id quantity lineItem { id } subtotalSet { shopMoney { amount } } }\n      }\n    }\n  }\n}`;\n\n/** Orders changed since `since` (ISO time), or every order the app may read when since is empty. */\nfunction ordersExport(since) {\n  const filter = since ? `(query: \"updated_at:>='${new Date(since).toISOString()}'\")` : '';\n  return `{\n  orders${filter} {\n    edges { node {\n      id name createdAt processedAt cancelledAt test displayFinancialStatus discountCodes\n      customer { id createdAt }\n      totalShippingPriceSet { shopMoney { amount } }\n      totalTaxSet { shopMoney { amount } }\n      totalPriceSet { shopMoney { amount } }\n      refunds { id createdAt }\n      lineItems { edges { node {\n        id sku quantity isGiftCard\n        variant { id product { id } }\n        originalUnitPriceSet { shopMoney { amount } }\n        discountAllocations { allocatedAmountSet { shopMoney { amount } } }\n      } } }\n    } }\n  }\n}`;\n}\n\nconst graphqlBody = (query, variables) => (variables ? { query, variables } : { query });\n\n/** 'gid://shopify/Order/5523' -> 5523 */\nfunction gidNum(gid) {\n  const n = Number(String(gid ?? '').split('/').pop());\n  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`Unexpected Shopify ID: ${gid}`);\n  return n;\n}\n\nconst cents = (x) => Math.round(Number(x ?? 0) * 100);\nconst fromCents = (c) => c / 100;\nconst shopCents = (set) => cents(set?.shopMoney?.amount);\n\n/** The data of a GraphQL reply, or an error naming what Shopify said. */\nfunction readGraphql(reply, what = 'Shopify') {\n  if (!reply || typeof reply !== 'object') throw new Error(`${what}: empty reply`);\n  if (Array.isArray(reply.errors) && reply.errors.length) {\n    throw new Error(`${what}: ${reply.errors.map((e) => e.message).join('; ')}`.slice(0, 400));\n  }\n  if (typeof reply.errors === 'string') throw new Error(`${what}: ${reply.errors}`.slice(0, 400));\n  if (!reply.data) throw new Error(`${what}: no data in the reply`);\n  return reply.data;\n}\n\nfunction readShop(reply) {\n  const shop = readGraphql(reply, 'Shop details').shop;\n  return { name: shop.name, timezone: shop.ianaTimezone, currency: shop.currencyCode };\n}\n\nfunction readBulkStart(reply, what) {\n  const r = readGraphql(reply, what).bulkOperationRunQuery;\n  if (r.userErrors?.length) throw new Error(`${what}: ${r.userErrors.map((e) => e.message).join('; ')}`);\n  return { id: r.bulkOperation.id, status: r.bulkOperation.status };\n}\n\n/**\n * Where an export stands after a check. state: 'done' (url may be null: nothing to\n * export), 'wait' (check again), or 'failed' (with the reason).\n */\nfunction readBulkStatus(reply, check, what, maxChecks = BULK_MAX_CHECKS) {\n  const op = readGraphql(reply, what).bulkOperation;\n  if (!op) return { state: 'failed', error: `${what}: Shopify doesn't know this export` };\n  if (op.status === 'COMPLETED') return { state: 'done', url: op.url || null, objects: Number(op.objectCount || 0) };\n  if (['CREATED', 'RUNNING'].includes(op.status)) {\n    if (check + 1 >= maxChecks) return { state: 'failed', error: `${what}: still running after ${maxChecks} checks` };\n    return { state: 'wait', status: op.status, objects: Number(op.objectCount || 0) };\n  }\n  return { state: 'failed', error: `${what}: ${op.status.toLowerCase()}${op.errorCode ? ` (${op.errorCode})` : ''}` };\n}\n\n/** JSONL from a bulk export: one object per line. */\nfunction parseJsonl(text) {\n  return String(text ?? '')\n    .split('\\n')\n    .filter((line) => line.trim())\n    .map((line) => JSON.parse(line));\n}\n\nconst typeOf = (gid) => String(gid).split('/')[3];\n\n/** Rows for sync_catalog. SKUs are made unique: blank ones get one from the variant ID. */\nfunction catalogRows(text) {\n  const products = [];\n  const variants = [];\n  const seen = new Set();\n  for (const row of parseJsonl(text)) {\n    const kind = typeOf(row.id);\n    if (kind === 'Product') {\n      products.push({\n        id: gidNum(row.id),\n        title: row.title,\n        product_type: row.productType || '',\n        is_bundle: /bundle/i.test(row.productType || ''),\n        status: String(row.status || 'ACTIVE').toLowerCase(),\n        created_at: row.createdAt,\n      });\n    } else if (kind === 'ProductVariant') {\n      const id = gidNum(row.id);\n      let sku = String(row.sku || '').trim() || `variant-${id}`;\n      if (seen.has(sku)) sku = `${sku}#${id}`;\n      seen.add(sku);\n      const cost = row.inventoryItem?.unitCost?.amount;\n      variants.push({\n        id,\n        product_id: gidNum(row.__parentId),\n        sku,\n        title: row.title || 'Default Title',\n        price: fromCents(cents(row.price)),\n        cost: cost === undefined || cost === null ? null : fromCents(cents(cost)),\n        created_at: row.createdAt,\n        available: row.inventoryItem?.tracked === false || row.inventoryQuantity === null || row.inventoryQuantity === undefined\n          ? null\n          : Number(row.inventoryQuantity),\n      });\n    }\n  }\n  return { products, variants };\n}\n\n/**\n * Orders from the export, as sync_orders wants them (refunds still to come).\n * Test orders are left out, as Shopify's reports do.\n */\nfunction readOrders(text) {\n  const orders = new Map();\n  const refundIds = [];\n  let testOrders = 0;\n  const rows = parseJsonl(text);\n  for (const row of rows) {\n    if (row.__parentId || typeOf(row.id) !== 'Order') continue;\n    if (row.test) {\n      testOrders += 1;\n      continue;\n    }\n    const digits = String(row.name || '').replace(/\\D/g, '');\n    orders.set(row.id, {\n      id: gidNum(row.id),\n      order_number: digits ? Number(digits.slice(-9)) : 0,\n      // processedAt is the order's real date (imported orders get createdAt = import time); Shopify's reports use it.\n      created_at: row.processedAt || row.createdAt,\n      currency: null, // set below from the store\n      subtotal_cents: 0,\n      discount_cents: 0,\n      total_shipping: fromCents(shopCents(row.totalShippingPriceSet)),\n      total_tax: fromCents(shopCents(row.totalTaxSet)),\n      total_price: fromCents(shopCents(row.totalPriceSet)),\n      discount_code: (row.discountCodes || [])[0] || null,\n      financial_status: String(row.displayFinancialStatus || 'PAID').toLowerCase(),\n      cancelled_at: row.cancelledAt || null,\n      customer: row.customer ? { id: gidNum(row.customer.id), created_at: row.customer.createdAt } : null,\n      lines: [],\n      refunds: [],\n    });\n    for (const r of row.refunds || []) refundIds.push(r.id);\n  }\n  for (const row of rows) {\n    if (!row.__parentId || typeOf(row.id) !== 'LineItem') continue;\n    const order = orders.get(row.__parentId);\n    // Gift cards are money held for later, not sales (Shopify leaves them out of its reports too).\n    if (!order || !(Number(row.quantity) > 0) || row.isGiftCard) continue;\n    const unit = shopCents(row.originalUnitPriceSet);\n    const discount = (row.discountAllocations || []).reduce((s, a) => s + shopCents(a.allocatedAmountSet), 0);\n    order.subtotal_cents += unit * Number(row.quantity);\n    order.discount_cents += discount;\n    order.lines.push({\n      id: gidNum(row.id),\n      product_id: row.variant?.product?.id ? gidNum(row.variant.product.id) : null,\n      variant_id: row.variant?.id ? gidNum(row.variant.id) : null,\n      sku: String(row.sku || '').trim(),\n      quantity: Number(row.quantity),\n      unit_price: fromCents(unit),\n      discount_amount: fromCents(discount),\n    });\n  }\n  const list = [...orders.values()].map(({ subtotal_cents: s, discount_cents: d, ...o }) => ({\n    ...o, subtotal_price: fromCents(s), total_discounts: fromCents(d),\n  }));\n  return { orders: list, refundIds, testOrders };\n}\n\n/** Refund IDs to read, a few per request. */\nfunction refundRequests(refundIds, size = REFUNDS_PER_REQUEST) {\n  const out = [];\n  for (let i = 0; i < refundIds.length; i += size) {\n    out.push({ body: graphqlBody(REFUNDS_QUERY, { ids: refundIds.slice(i, i + size) }) });\n  }\n  return out;\n}\n\n/** Refund lines by order ID, from the replies to refundRequests(). */\nfunction readRefunds(replies) {\n  const byOrder = new Map();\n  for (const reply of replies) {\n    for (const refund of readGraphql(reply, 'Refunds').nodes || []) {\n      if (!refund) continue;\n      if (refund.refundLineItems?.pageInfo?.hasNextPage) {\n        throw new Error(`Refund ${refund.id} has more than 50 lines; the sync doesn't read those yet.`);\n      }\n      const orderId = gidNum(refund.order.id);\n      if (!byOrder.has(orderId)) byOrder.set(orderId, []);\n      for (const line of refund.refundLineItems?.nodes || []) {\n        if (!(Number(line.quantity) > 0)) continue;\n        byOrder.get(orderId).push({\n          id: gidNum(line.id),\n          order_line_id: gidNum(line.lineItem.id),\n          created_at: refund.createdAt,\n          quantity: Number(line.quantity),\n          amount: fromCents(shopCents(line.subtotalSet)),\n        });\n      }\n    }\n  }\n  return byOrder;\n}\n\n/** Orders with their refunds and the store currency, in batches for sync_orders. */\nfunction orderBatches(orders, refundsByOrder, currency, size = ORDERS_PER_BATCH) {\n  const full = orders.map((o) => ({ ...o, currency, refunds: refundsByOrder.get(o.id) || [] }));\n  const out = [];\n  for (let i = 0; i < full.length; i += size) out.push(full.slice(i, i + size));\n  return out;\n}\n\n/** One line for the run record and the Run now reply. */\nfunction syncSummary(detail) {\n  const n = (x) => Number(x || 0).toLocaleString('en-US');\n  const parts = [\n    `${n(detail.orders)} orders`,\n    `${n(detail.lines)} lines`,\n    `${n(detail.refund_lines)} refund lines`,\n    `${n(detail.variants)} variants`,\n  ];\n  if (detail.test_orders) parts.push(`${n(detail.test_orders)} test orders skipped`);\n  if (detail.removed_product_lines) parts.push(`${n(detail.removed_product_lines)} lines of removed products`);\n  return parts.join(', ');\n}\n\nif (typeof module !== 'undefined' && module.exports) {\n  module.exports = {\n    SHOPIFY_API_VERSION, BULK_MAX_CHECKS, REFUNDS_PER_REQUEST, ORDERS_PER_BATCH,\n    SHOP_QUERY, BULK_RUN_MUTATION, BULK_STATUS_QUERY, CATALOG_EXPORT, REFUNDS_QUERY,\n    ordersExport, graphqlBody, gidNum, readGraphql, readShop, readBulkStart, readBulkStatus, parseJsonl,\n    catalogRows, readOrders, refundRequests, readRefunds, orderBatches, syncSummary,\n  };\n}\n\n// The store's name, timezone and currency, for sync_begin.\nreturn [{ json: { shop: readShop($input.first().json) } }];"
+      }
+    },
+    {
+      "id": "afea9cf5-c8ea-5950-aa07-6a8fd5106031",
+      "name": "Start sync",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1200,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').first().json.supabase_url }}/rest/v1/rpc/sync_begin",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "supabaseApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Profile",
+              "value": "={{ $('Config').first().json.schema }}"
+            },
+            {
+              "name": "Accept-Profile",
+              "value": "={{ $('Config').first().json.schema }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ p_shop: $json.shop, p_manual: $('Config').first().json.manual }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "27565402-2621-5ef6-a45c-f0126e2983b9",
+      "name": "Due?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1440,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "05ec9639-88a4-5caf-a418-68e6a02a4a25",
+              "leftValue": "={{ $json.due }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "3bc4c2e1-5433-5d60-a020-0e23d8f46a5f",
+      "name": "Start catalog export",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1680,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://' + $('Config').first().json.shop + '/admin/api/' + $('Config').first().json.api_version + '/graphql.json' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Shopify-Access-Token",
+              "value": "={{ $('Get token').first().json.access_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ query: \"mutation run($query: String!) {\\n  bulkOperationRunQuery(query: $query) { bulkOperation { id status } userErrors { field message } }\\n}\", variables: { query: \"{\\n  products {\\n    edges { node {\\n      id title productType status createdAt\\n      variants { edges { node {\\n        id sku title price createdAt inventoryQuantity\\n        inventoryItem { tracked unitCost { amount } }\\n      } } }\\n    } }\\n  }\\n}\" } }) }}",
+        "options": {
+          "timeout": 60000
+        }
+      }
+    },
+    {
+      "id": "35c3c79a-a91c-5a4f-a5d6-2785d4696a00",
+      "name": "Catalog export started",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1920,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Shopify sync: the GraphQL the workflow sends and the code that turns Shopify's\n// answers into rows for shelf.sync_catalog() and shelf.sync_orders().\n//\n// The catalog and the orders come from bulk operations (one JSONL file each, no\n// query cost limit, any store size). Child rows in the file point at their parent\n// with __parentId. Refund lines can't be in an order export (Shopify doesn't allow\n// a connection inside a list), so they are read afterwards, a few refunds at a time.\n//\n// Money is the shop's currency (shopMoney). Every amount is summed in cents.\n\nconst SHOPIFY_API_VERSION = '2026-10';\nconst BULK_MAX_CHECKS = 60;       // checks 20 seconds apart: about 20 minutes per export\nconst REFUNDS_PER_REQUEST = 4;    // keeps each refund request under Shopify's 1,000-point query limit\nconst ORDERS_PER_BATCH = 200;     // orders per call to sync_orders\n\nconst SHOP_QUERY = '{ shop { name ianaTimezone currencyCode } }';\n\nconst BULK_RUN_MUTATION = `mutation run($query: String!) {\n  bulkOperationRunQuery(query: $query) { bulkOperation { id status } userErrors { field message } }\n}`;\n\nconst BULK_STATUS_QUERY = `query status($id: ID!) {\n  bulkOperation(id: $id) { id status errorCode objectCount url partialDataUrl }\n}`;\n\nconst CATALOG_EXPORT = `{\n  products {\n    edges { node {\n      id title productType status createdAt\n      variants { edges { node {\n        id sku title price createdAt inventoryQuantity\n        inventoryItem { tracked unitCost { amount } }\n      } } }\n    } }\n  }\n}`;\n\nconst REFUNDS_QUERY = `query refunds($ids: [ID!]!) {\n  nodes(ids: $ids) {\n    ... on Refund {\n      id createdAt\n      order { id }\n      refundLineItems(first: 50) {\n        pageInfo { hasNextPage }\n        nodes { id quantity lineItem { id } subtotalSet { shopMoney { amount } } }\n      }\n    }\n  }\n}`;\n\n/** Orders changed since `since` (ISO time), or every order the app may read when since is empty. */\nfunction ordersExport(since) {\n  const filter = since ? `(query: \"updated_at:>='${new Date(since).toISOString()}'\")` : '';\n  return `{\n  orders${filter} {\n    edges { node {\n      id name createdAt processedAt cancelledAt test displayFinancialStatus discountCodes\n      customer { id createdAt }\n      totalShippingPriceSet { shopMoney { amount } }\n      totalTaxSet { shopMoney { amount } }\n      totalPriceSet { shopMoney { amount } }\n      refunds { id createdAt }\n      lineItems { edges { node {\n        id sku quantity isGiftCard\n        variant { id product { id } }\n        originalUnitPriceSet { shopMoney { amount } }\n        discountAllocations { allocatedAmountSet { shopMoney { amount } } }\n      } } }\n    } }\n  }\n}`;\n}\n\nconst graphqlBody = (query, variables) => (variables ? { query, variables } : { query });\n\n/** 'gid://shopify/Order/5523' -> 5523 */\nfunction gidNum(gid) {\n  const n = Number(String(gid ?? '').split('/').pop());\n  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`Unexpected Shopify ID: ${gid}`);\n  return n;\n}\n\nconst cents = (x) => Math.round(Number(x ?? 0) * 100);\nconst fromCents = (c) => c / 100;\nconst shopCents = (set) => cents(set?.shopMoney?.amount);\n\n/** The data of a GraphQL reply, or an error naming what Shopify said. */\nfunction readGraphql(reply, what = 'Shopify') {\n  if (!reply || typeof reply !== 'object') throw new Error(`${what}: empty reply`);\n  if (Array.isArray(reply.errors) && reply.errors.length) {\n    throw new Error(`${what}: ${reply.errors.map((e) => e.message).join('; ')}`.slice(0, 400));\n  }\n  if (typeof reply.errors === 'string') throw new Error(`${what}: ${reply.errors}`.slice(0, 400));\n  if (!reply.data) throw new Error(`${what}: no data in the reply`);\n  return reply.data;\n}\n\nfunction readShop(reply) {\n  const shop = readGraphql(reply, 'Shop details').shop;\n  return { name: shop.name, timezone: shop.ianaTimezone, currency: shop.currencyCode };\n}\n\nfunction readBulkStart(reply, what) {\n  const r = readGraphql(reply, what).bulkOperationRunQuery;\n  if (r.userErrors?.length) throw new Error(`${what}: ${r.userErrors.map((e) => e.message).join('; ')}`);\n  return { id: r.bulkOperation.id, status: r.bulkOperation.status };\n}\n\n/**\n * Where an export stands after a check. state: 'done' (url may be null: nothing to\n * export), 'wait' (check again), or 'failed' (with the reason).\n */\nfunction readBulkStatus(reply, check, what, maxChecks = BULK_MAX_CHECKS) {\n  const op = readGraphql(reply, what).bulkOperation;\n  if (!op) return { state: 'failed', error: `${what}: Shopify doesn't know this export` };\n  if (op.status === 'COMPLETED') return { state: 'done', url: op.url || null, objects: Number(op.objectCount || 0) };\n  if (['CREATED', 'RUNNING'].includes(op.status)) {\n    if (check + 1 >= maxChecks) return { state: 'failed', error: `${what}: still running after ${maxChecks} checks` };\n    return { state: 'wait', status: op.status, objects: Number(op.objectCount || 0) };\n  }\n  return { state: 'failed', error: `${what}: ${op.status.toLowerCase()}${op.errorCode ? ` (${op.errorCode})` : ''}` };\n}\n\n/** JSONL from a bulk export: one object per line. */\nfunction parseJsonl(text) {\n  return String(text ?? '')\n    .split('\\n')\n    .filter((line) => line.trim())\n    .map((line) => JSON.parse(line));\n}\n\nconst typeOf = (gid) => String(gid).split('/')[3];\n\n/** Rows for sync_catalog. SKUs are made unique: blank ones get one from the variant ID. */\nfunction catalogRows(text) {\n  const products = [];\n  const variants = [];\n  const seen = new Set();\n  for (const row of parseJsonl(text)) {\n    const kind = typeOf(row.id);\n    if (kind === 'Product') {\n      products.push({\n        id: gidNum(row.id),\n        title: row.title,\n        product_type: row.productType || '',\n        is_bundle: /bundle/i.test(row.productType || ''),\n        status: String(row.status || 'ACTIVE').toLowerCase(),\n        created_at: row.createdAt,\n      });\n    } else if (kind === 'ProductVariant') {\n      const id = gidNum(row.id);\n      let sku = String(row.sku || '').trim() || `variant-${id}`;\n      if (seen.has(sku)) sku = `${sku}#${id}`;\n      seen.add(sku);\n      const cost = row.inventoryItem?.unitCost?.amount;\n      variants.push({\n        id,\n        product_id: gidNum(row.__parentId),\n        sku,\n        title: row.title || 'Default Title',\n        price: fromCents(cents(row.price)),\n        cost: cost === undefined || cost === null ? null : fromCents(cents(cost)),\n        created_at: row.createdAt,\n        available: row.inventoryItem?.tracked === false || row.inventoryQuantity === null || row.inventoryQuantity === undefined\n          ? null\n          : Number(row.inventoryQuantity),\n      });\n    }\n  }\n  return { products, variants };\n}\n\n/**\n * Orders from the export, as sync_orders wants them (refunds still to come).\n * Test orders are left out, as Shopify's reports do.\n */\nfunction readOrders(text) {\n  const orders = new Map();\n  const refundIds = [];\n  let testOrders = 0;\n  const rows = parseJsonl(text);\n  for (const row of rows) {\n    if (row.__parentId || typeOf(row.id) !== 'Order') continue;\n    if (row.test) {\n      testOrders += 1;\n      continue;\n    }\n    const digits = String(row.name || '').replace(/\\D/g, '');\n    orders.set(row.id, {\n      id: gidNum(row.id),\n      order_number: digits ? Number(digits.slice(-9)) : 0,\n      // processedAt is the order's real date (imported orders get createdAt = import time); Shopify's reports use it.\n      created_at: row.processedAt || row.createdAt,\n      currency: null, // set below from the store\n      subtotal_cents: 0,\n      discount_cents: 0,\n      total_shipping: fromCents(shopCents(row.totalShippingPriceSet)),\n      total_tax: fromCents(shopCents(row.totalTaxSet)),\n      total_price: fromCents(shopCents(row.totalPriceSet)),\n      discount_code: (row.discountCodes || [])[0] || null,\n      financial_status: String(row.displayFinancialStatus || 'PAID').toLowerCase(),\n      cancelled_at: row.cancelledAt || null,\n      customer: row.customer ? { id: gidNum(row.customer.id), created_at: row.customer.createdAt } : null,\n      lines: [],\n      refunds: [],\n    });\n    for (const r of row.refunds || []) refundIds.push(r.id);\n  }\n  for (const row of rows) {\n    if (!row.__parentId || typeOf(row.id) !== 'LineItem') continue;\n    const order = orders.get(row.__parentId);\n    // Gift cards are money held for later, not sales (Shopify leaves them out of its reports too).\n    if (!order || !(Number(row.quantity) > 0) || row.isGiftCard) continue;\n    const unit = shopCents(row.originalUnitPriceSet);\n    const discount = (row.discountAllocations || []).reduce((s, a) => s + shopCents(a.allocatedAmountSet), 0);\n    order.subtotal_cents += unit * Number(row.quantity);\n    order.discount_cents += discount;\n    order.lines.push({\n      id: gidNum(row.id),\n      product_id: row.variant?.product?.id ? gidNum(row.variant.product.id) : null,\n      variant_id: row.variant?.id ? gidNum(row.variant.id) : null,\n      sku: String(row.sku || '').trim(),\n      quantity: Number(row.quantity),\n      unit_price: fromCents(unit),\n      discount_amount: fromCents(discount),\n    });\n  }\n  const list = [...orders.values()].map(({ subtotal_cents: s, discount_cents: d, ...o }) => ({\n    ...o, subtotal_price: fromCents(s), total_discounts: fromCents(d),\n  }));\n  return { orders: list, refundIds, testOrders };\n}\n\n/** Refund IDs to read, a few per request. */\nfunction refundRequests(refundIds, size = REFUNDS_PER_REQUEST) {\n  const out = [];\n  for (let i = 0; i < refundIds.length; i += size) {\n    out.push({ body: graphqlBody(REFUNDS_QUERY, { ids: refundIds.slice(i, i + size) }) });\n  }\n  return out;\n}\n\n/** Refund lines by order ID, from the replies to refundRequests(). */\nfunction readRefunds(replies) {\n  const byOrder = new Map();\n  for (const reply of replies) {\n    for (const refund of readGraphql(reply, 'Refunds').nodes || []) {\n      if (!refund) continue;\n      if (refund.refundLineItems?.pageInfo?.hasNextPage) {\n        throw new Error(`Refund ${refund.id} has more than 50 lines; the sync doesn't read those yet.`);\n      }\n      const orderId = gidNum(refund.order.id);\n      if (!byOrder.has(orderId)) byOrder.set(orderId, []);\n      for (const line of refund.refundLineItems?.nodes || []) {\n        if (!(Number(line.quantity) > 0)) continue;\n        byOrder.get(orderId).push({\n          id: gidNum(line.id),\n          order_line_id: gidNum(line.lineItem.id),\n          created_at: refund.createdAt,\n          quantity: Number(line.quantity),\n          amount: fromCents(shopCents(line.subtotalSet)),\n        });\n      }\n    }\n  }\n  return byOrder;\n}\n\n/** Orders with their refunds and the store currency, in batches for sync_orders. */\nfunction orderBatches(orders, refundsByOrder, currency, size = ORDERS_PER_BATCH) {\n  const full = orders.map((o) => ({ ...o, currency, refunds: refundsByOrder.get(o.id) || [] }));\n  const out = [];\n  for (let i = 0; i < full.length; i += size) out.push(full.slice(i, i + size));\n  return out;\n}\n\n/** One line for the run record and the Run now reply. */\nfunction syncSummary(detail) {\n  const n = (x) => Number(x || 0).toLocaleString('en-US');\n  const parts = [\n    `${n(detail.orders)} orders`,\n    `${n(detail.lines)} lines`,\n    `${n(detail.refund_lines)} refund lines`,\n    `${n(detail.variants)} variants`,\n  ];\n  if (detail.test_orders) parts.push(`${n(detail.test_orders)} test orders skipped`);\n  if (detail.removed_product_lines) parts.push(`${n(detail.removed_product_lines)} lines of removed products`);\n  return parts.join(', ');\n}\n\nif (typeof module !== 'undefined' && module.exports) {\n  module.exports = {\n    SHOPIFY_API_VERSION, BULK_MAX_CHECKS, REFUNDS_PER_REQUEST, ORDERS_PER_BATCH,\n    SHOP_QUERY, BULK_RUN_MUTATION, BULK_STATUS_QUERY, CATALOG_EXPORT, REFUNDS_QUERY,\n    ordersExport, graphqlBody, gidNum, readGraphql, readShop, readBulkStart, readBulkStatus, parseJsonl,\n    catalogRows, readOrders, refundRequests, readRefunds, orderBatches, syncSummary,\n  };\n}\n\n// The export is running at Shopify. Ask how it's going every 20 seconds.\nconst started = readBulkStart($input.first().json, 'Catalog export');\nreturn [{ json: { id: started.id, body: graphqlBody(BULK_STATUS_QUERY, { id: started.id }) } }];"
+      }
+    },
+    {
+      "id": "474bcb77-08f9-5594-adaf-79ded4509466",
+      "name": "Wait for catalog",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        2160,
+        300
+      ],
+      "parameters": {
+        "amount": 20,
+        "unit": "seconds"
+      },
+      "webhookId": "8dbaedfb-488d-5eb7-a8b4-fa01f4d66c54"
+    },
+    {
+      "id": "361b3701-60eb-57e4-ae8d-96185335d172",
+      "name": "Check catalog export",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2400,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://' + $('Config').first().json.shop + '/admin/api/' + $('Config').first().json.api_version + '/graphql.json' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Shopify-Access-Token",
+              "value": "={{ $('Get token').first().json.access_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "94697fec-aef3-5875-a0d7-c9a3e57c8e41",
+      "name": "Catalog status",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2640,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Shopify sync: the GraphQL the workflow sends and the code that turns Shopify's\n// answers into rows for shelf.sync_catalog() and shelf.sync_orders().\n//\n// The catalog and the orders come from bulk operations (one JSONL file each, no\n// query cost limit, any store size). Child rows in the file point at their parent\n// with __parentId. Refund lines can't be in an order export (Shopify doesn't allow\n// a connection inside a list), so they are read afterwards, a few refunds at a time.\n//\n// Money is the shop's currency (shopMoney). Every amount is summed in cents.\n\nconst SHOPIFY_API_VERSION = '2026-10';\nconst BULK_MAX_CHECKS = 60;       // checks 20 seconds apart: about 20 minutes per export\nconst REFUNDS_PER_REQUEST = 4;    // keeps each refund request under Shopify's 1,000-point query limit\nconst ORDERS_PER_BATCH = 200;     // orders per call to sync_orders\n\nconst SHOP_QUERY = '{ shop { name ianaTimezone currencyCode } }';\n\nconst BULK_RUN_MUTATION = `mutation run($query: String!) {\n  bulkOperationRunQuery(query: $query) { bulkOperation { id status } userErrors { field message } }\n}`;\n\nconst BULK_STATUS_QUERY = `query status($id: ID!) {\n  bulkOperation(id: $id) { id status errorCode objectCount url partialDataUrl }\n}`;\n\nconst CATALOG_EXPORT = `{\n  products {\n    edges { node {\n      id title productType status createdAt\n      variants { edges { node {\n        id sku title price createdAt inventoryQuantity\n        inventoryItem { tracked unitCost { amount } }\n      } } }\n    } }\n  }\n}`;\n\nconst REFUNDS_QUERY = `query refunds($ids: [ID!]!) {\n  nodes(ids: $ids) {\n    ... on Refund {\n      id createdAt\n      order { id }\n      refundLineItems(first: 50) {\n        pageInfo { hasNextPage }\n        nodes { id quantity lineItem { id } subtotalSet { shopMoney { amount } } }\n      }\n    }\n  }\n}`;\n\n/** Orders changed since `since` (ISO time), or every order the app may read when since is empty. */\nfunction ordersExport(since) {\n  const filter = since ? `(query: \"updated_at:>='${new Date(since).toISOString()}'\")` : '';\n  return `{\n  orders${filter} {\n    edges { node {\n      id name createdAt processedAt cancelledAt test displayFinancialStatus discountCodes\n      customer { id createdAt }\n      totalShippingPriceSet { shopMoney { amount } }\n      totalTaxSet { shopMoney { amount } }\n      totalPriceSet { shopMoney { amount } }\n      refunds { id createdAt }\n      lineItems { edges { node {\n        id sku quantity isGiftCard\n        variant { id product { id } }\n        originalUnitPriceSet { shopMoney { amount } }\n        discountAllocations { allocatedAmountSet { shopMoney { amount } } }\n      } } }\n    } }\n  }\n}`;\n}\n\nconst graphqlBody = (query, variables) => (variables ? { query, variables } : { query });\n\n/** 'gid://shopify/Order/5523' -> 5523 */\nfunction gidNum(gid) {\n  const n = Number(String(gid ?? '').split('/').pop());\n  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`Unexpected Shopify ID: ${gid}`);\n  return n;\n}\n\nconst cents = (x) => Math.round(Number(x ?? 0) * 100);\nconst fromCents = (c) => c / 100;\nconst shopCents = (set) => cents(set?.shopMoney?.amount);\n\n/** The data of a GraphQL reply, or an error naming what Shopify said. */\nfunction readGraphql(reply, what = 'Shopify') {\n  if (!reply || typeof reply !== 'object') throw new Error(`${what}: empty reply`);\n  if (Array.isArray(reply.errors) && reply.errors.length) {\n    throw new Error(`${what}: ${reply.errors.map((e) => e.message).join('; ')}`.slice(0, 400));\n  }\n  if (typeof reply.errors === 'string') throw new Error(`${what}: ${reply.errors}`.slice(0, 400));\n  if (!reply.data) throw new Error(`${what}: no data in the reply`);\n  return reply.data;\n}\n\nfunction readShop(reply) {\n  const shop = readGraphql(reply, 'Shop details').shop;\n  return { name: shop.name, timezone: shop.ianaTimezone, currency: shop.currencyCode };\n}\n\nfunction readBulkStart(reply, what) {\n  const r = readGraphql(reply, what).bulkOperationRunQuery;\n  if (r.userErrors?.length) throw new Error(`${what}: ${r.userErrors.map((e) => e.message).join('; ')}`);\n  return { id: r.bulkOperation.id, status: r.bulkOperation.status };\n}\n\n/**\n * Where an export stands after a check. state: 'done' (url may be null: nothing to\n * export), 'wait' (check again), or 'failed' (with the reason).\n */\nfunction readBulkStatus(reply, check, what, maxChecks = BULK_MAX_CHECKS) {\n  const op = readGraphql(reply, what).bulkOperation;\n  if (!op) return { state: 'failed', error: `${what}: Shopify doesn't know this export` };\n  if (op.status === 'COMPLETED') return { state: 'done', url: op.url || null, objects: Number(op.objectCount || 0) };\n  if (['CREATED', 'RUNNING'].includes(op.status)) {\n    if (check + 1 >= maxChecks) return { state: 'failed', error: `${what}: still running after ${maxChecks} checks` };\n    return { state: 'wait', status: op.status, objects: Number(op.objectCount || 0) };\n  }\n  return { state: 'failed', error: `${what}: ${op.status.toLowerCase()}${op.errorCode ? ` (${op.errorCode})` : ''}` };\n}\n\n/** JSONL from a bulk export: one object per line. */\nfunction parseJsonl(text) {\n  return String(text ?? '')\n    .split('\\n')\n    .filter((line) => line.trim())\n    .map((line) => JSON.parse(line));\n}\n\nconst typeOf = (gid) => String(gid).split('/')[3];\n\n/** Rows for sync_catalog. SKUs are made unique: blank ones get one from the variant ID. */\nfunction catalogRows(text) {\n  const products = [];\n  const variants = [];\n  const seen = new Set();\n  for (const row of parseJsonl(text)) {\n    const kind = typeOf(row.id);\n    if (kind === 'Product') {\n      products.push({\n        id: gidNum(row.id),\n        title: row.title,\n        product_type: row.productType || '',\n        is_bundle: /bundle/i.test(row.productType || ''),\n        status: String(row.status || 'ACTIVE').toLowerCase(),\n        created_at: row.createdAt,\n      });\n    } else if (kind === 'ProductVariant') {\n      const id = gidNum(row.id);\n      let sku = String(row.sku || '').trim() || `variant-${id}`;\n      if (seen.has(sku)) sku = `${sku}#${id}`;\n      seen.add(sku);\n      const cost = row.inventoryItem?.unitCost?.amount;\n      variants.push({\n        id,\n        product_id: gidNum(row.__parentId),\n        sku,\n        title: row.title || 'Default Title',\n        price: fromCents(cents(row.price)),\n        cost: cost === undefined || cost === null ? null : fromCents(cents(cost)),\n        created_at: row.createdAt,\n        available: row.inventoryItem?.tracked === false || row.inventoryQuantity === null || row.inventoryQuantity === undefined\n          ? null\n          : Number(row.inventoryQuantity),\n      });\n    }\n  }\n  return { products, variants };\n}\n\n/**\n * Orders from the export, as sync_orders wants them (refunds still to come).\n * Test orders are left out, as Shopify's reports do.\n */\nfunction readOrders(text) {\n  const orders = new Map();\n  const refundIds = [];\n  let testOrders = 0;\n  const rows = parseJsonl(text);\n  for (const row of rows) {\n    if (row.__parentId || typeOf(row.id) !== 'Order') continue;\n    if (row.test) {\n      testOrders += 1;\n      continue;\n    }\n    const digits = String(row.name || '').replace(/\\D/g, '');\n    orders.set(row.id, {\n      id: gidNum(row.id),\n      order_number: digits ? Number(digits.slice(-9)) : 0,\n      // processedAt is the order's real date (imported orders get createdAt = import time); Shopify's reports use it.\n      created_at: row.processedAt || row.createdAt,\n      currency: null, // set below from the store\n      subtotal_cents: 0,\n      discount_cents: 0,\n      total_shipping: fromCents(shopCents(row.totalShippingPriceSet)),\n      total_tax: fromCents(shopCents(row.totalTaxSet)),\n      total_price: fromCents(shopCents(row.totalPriceSet)),\n      discount_code: (row.discountCodes || [])[0] || null,\n      financial_status: String(row.displayFinancialStatus || 'PAID').toLowerCase(),\n      cancelled_at: row.cancelledAt || null,\n      customer: row.customer ? { id: gidNum(row.customer.id), created_at: row.customer.createdAt } : null,\n      lines: [],\n      refunds: [],\n    });\n    for (const r of row.refunds || []) refundIds.push(r.id);\n  }\n  for (const row of rows) {\n    if (!row.__parentId || typeOf(row.id) !== 'LineItem') continue;\n    const order = orders.get(row.__parentId);\n    // Gift cards are money held for later, not sales (Shopify leaves them out of its reports too).\n    if (!order || !(Number(row.quantity) > 0) || row.isGiftCard) continue;\n    const unit = shopCents(row.originalUnitPriceSet);\n    const discount = (row.discountAllocations || []).reduce((s, a) => s + shopCents(a.allocatedAmountSet), 0);\n    order.subtotal_cents += unit * Number(row.quantity);\n    order.discount_cents += discount;\n    order.lines.push({\n      id: gidNum(row.id),\n      product_id: row.variant?.product?.id ? gidNum(row.variant.product.id) : null,\n      variant_id: row.variant?.id ? gidNum(row.variant.id) : null,\n      sku: String(row.sku || '').trim(),\n      quantity: Number(row.quantity),\n      unit_price: fromCents(unit),\n      discount_amount: fromCents(discount),\n    });\n  }\n  const list = [...orders.values()].map(({ subtotal_cents: s, discount_cents: d, ...o }) => ({\n    ...o, subtotal_price: fromCents(s), total_discounts: fromCents(d),\n  }));\n  return { orders: list, refundIds, testOrders };\n}\n\n/** Refund IDs to read, a few per request. */\nfunction refundRequests(refundIds, size = REFUNDS_PER_REQUEST) {\n  const out = [];\n  for (let i = 0; i < refundIds.length; i += size) {\n    out.push({ body: graphqlBody(REFUNDS_QUERY, { ids: refundIds.slice(i, i + size) }) });\n  }\n  return out;\n}\n\n/** Refund lines by order ID, from the replies to refundRequests(). */\nfunction readRefunds(replies) {\n  const byOrder = new Map();\n  for (const reply of replies) {\n    for (const refund of readGraphql(reply, 'Refunds').nodes || []) {\n      if (!refund) continue;\n      if (refund.refundLineItems?.pageInfo?.hasNextPage) {\n        throw new Error(`Refund ${refund.id} has more than 50 lines; the sync doesn't read those yet.`);\n      }\n      const orderId = gidNum(refund.order.id);\n      if (!byOrder.has(orderId)) byOrder.set(orderId, []);\n      for (const line of refund.refundLineItems?.nodes || []) {\n        if (!(Number(line.quantity) > 0)) continue;\n        byOrder.get(orderId).push({\n          id: gidNum(line.id),\n          order_line_id: gidNum(line.lineItem.id),\n          created_at: refund.createdAt,\n          quantity: Number(line.quantity),\n          amount: fromCents(shopCents(line.subtotalSet)),\n        });\n      }\n    }\n  }\n  return byOrder;\n}\n\n/** Orders with their refunds and the store currency, in batches for sync_orders. */\nfunction orderBatches(orders, refundsByOrder, currency, size = ORDERS_PER_BATCH) {\n  const full = orders.map((o) => ({ ...o, currency, refunds: refundsByOrder.get(o.id) || [] }));\n  const out = [];\n  for (let i = 0; i < full.length; i += size) out.push(full.slice(i, i + size));\n  return out;\n}\n\n/** One line for the run record and the Run now reply. */\nfunction syncSummary(detail) {\n  const n = (x) => Number(x || 0).toLocaleString('en-US');\n  const parts = [\n    `${n(detail.orders)} orders`,\n    `${n(detail.lines)} lines`,\n    `${n(detail.refund_lines)} refund lines`,\n    `${n(detail.variants)} variants`,\n  ];\n  if (detail.test_orders) parts.push(`${n(detail.test_orders)} test orders skipped`);\n  if (detail.removed_product_lines) parts.push(`${n(detail.removed_product_lines)} lines of removed products`);\n  return parts.join(', ');\n}\n\nif (typeof module !== 'undefined' && module.exports) {\n  module.exports = {\n    SHOPIFY_API_VERSION, BULK_MAX_CHECKS, REFUNDS_PER_REQUEST, ORDERS_PER_BATCH,\n    SHOP_QUERY, BULK_RUN_MUTATION, BULK_STATUS_QUERY, CATALOG_EXPORT, REFUNDS_QUERY,\n    ordersExport, graphqlBody, gidNum, readGraphql, readShop, readBulkStart, readBulkStatus, parseJsonl,\n    catalogRows, readOrders, refundRequests, readRefunds, orderBatches, syncSummary,\n  };\n}\n\n// $runIndex counts the checks so far. A failed or endless export stops the run here;\n// it stays open and the next hourly run starts again from the same point.\nconst status = readBulkStatus($input.first().json, $runIndex, 'Catalog export');\nif (status.state === 'failed') throw new Error(status.error);\nconst id = $('Catalog export started').first().json.id;\nreturn [{ json: { ...status, body: graphqlBody(BULK_STATUS_QUERY, { id }) } }];"
+      }
+    },
+    {
+      "id": "6828cd83-ece6-589f-af3b-4fe6e9b5cfa6",
+      "name": "Catalog still running?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2880,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "2f70228b-18a4-5217-a1e2-c1958a12c3ab",
+              "leftValue": "={{ $json.state === 'wait' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "79c9a088-cb83-59eb-a67b-b36c9a900ebc",
+      "name": "Download catalog",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3120,
+        300
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.url }}",
+        "options": {
+          "timeout": 300000,
+          "response": {
+            "response": {
+              "responseFormat": "text",
+              "outputPropertyName": "data"
+            }
+          }
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "6b88f526-637d-5a1c-a067-00e41006f130",
+      "name": "Read catalog",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3360,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Shopify sync: the GraphQL the workflow sends and the code that turns Shopify's\n// answers into rows for shelf.sync_catalog() and shelf.sync_orders().\n//\n// The catalog and the orders come from bulk operations (one JSONL file each, no\n// query cost limit, any store size). Child rows in the file point at their parent\n// with __parentId. Refund lines can't be in an order export (Shopify doesn't allow\n// a connection inside a list), so they are read afterwards, a few refunds at a time.\n//\n// Money is the shop's currency (shopMoney). Every amount is summed in cents.\n\nconst SHOPIFY_API_VERSION = '2026-10';\nconst BULK_MAX_CHECKS = 60;       // checks 20 seconds apart: about 20 minutes per export\nconst REFUNDS_PER_REQUEST = 4;    // keeps each refund request under Shopify's 1,000-point query limit\nconst ORDERS_PER_BATCH = 200;     // orders per call to sync_orders\n\nconst SHOP_QUERY = '{ shop { name ianaTimezone currencyCode } }';\n\nconst BULK_RUN_MUTATION = `mutation run($query: String!) {\n  bulkOperationRunQuery(query: $query) { bulkOperation { id status } userErrors { field message } }\n}`;\n\nconst BULK_STATUS_QUERY = `query status($id: ID!) {\n  bulkOperation(id: $id) { id status errorCode objectCount url partialDataUrl }\n}`;\n\nconst CATALOG_EXPORT = `{\n  products {\n    edges { node {\n      id title productType status createdAt\n      variants { edges { node {\n        id sku title price createdAt inventoryQuantity\n        inventoryItem { tracked unitCost { amount } }\n      } } }\n    } }\n  }\n}`;\n\nconst REFUNDS_QUERY = `query refunds($ids: [ID!]!) {\n  nodes(ids: $ids) {\n    ... on Refund {\n      id createdAt\n      order { id }\n      refundLineItems(first: 50) {\n        pageInfo { hasNextPage }\n        nodes { id quantity lineItem { id } subtotalSet { shopMoney { amount } } }\n      }\n    }\n  }\n}`;\n\n/** Orders changed since `since` (ISO time), or every order the app may read when since is empty. */\nfunction ordersExport(since) {\n  const filter = since ? `(query: \"updated_at:>='${new Date(since).toISOString()}'\")` : '';\n  return `{\n  orders${filter} {\n    edges { node {\n      id name createdAt processedAt cancelledAt test displayFinancialStatus discountCodes\n      customer { id createdAt }\n      totalShippingPriceSet { shopMoney { amount } }\n      totalTaxSet { shopMoney { amount } }\n      totalPriceSet { shopMoney { amount } }\n      refunds { id createdAt }\n      lineItems { edges { node {\n        id sku quantity isGiftCard\n        variant { id product { id } }\n        originalUnitPriceSet { shopMoney { amount } }\n        discountAllocations { allocatedAmountSet { shopMoney { amount } } }\n      } } }\n    } }\n  }\n}`;\n}\n\nconst graphqlBody = (query, variables) => (variables ? { query, variables } : { query });\n\n/** 'gid://shopify/Order/5523' -> 5523 */\nfunction gidNum(gid) {\n  const n = Number(String(gid ?? '').split('/').pop());\n  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`Unexpected Shopify ID: ${gid}`);\n  return n;\n}\n\nconst cents = (x) => Math.round(Number(x ?? 0) * 100);\nconst fromCents = (c) => c / 100;\nconst shopCents = (set) => cents(set?.shopMoney?.amount);\n\n/** The data of a GraphQL reply, or an error naming what Shopify said. */\nfunction readGraphql(reply, what = 'Shopify') {\n  if (!reply || typeof reply !== 'object') throw new Error(`${what}: empty reply`);\n  if (Array.isArray(reply.errors) && reply.errors.length) {\n    throw new Error(`${what}: ${reply.errors.map((e) => e.message).join('; ')}`.slice(0, 400));\n  }\n  if (typeof reply.errors === 'string') throw new Error(`${what}: ${reply.errors}`.slice(0, 400));\n  if (!reply.data) throw new Error(`${what}: no data in the reply`);\n  return reply.data;\n}\n\nfunction readShop(reply) {\n  const shop = readGraphql(reply, 'Shop details').shop;\n  return { name: shop.name, timezone: shop.ianaTimezone, currency: shop.currencyCode };\n}\n\nfunction readBulkStart(reply, what) {\n  const r = readGraphql(reply, what).bulkOperationRunQuery;\n  if (r.userErrors?.length) throw new Error(`${what}: ${r.userErrors.map((e) => e.message).join('; ')}`);\n  return { id: r.bulkOperation.id, status: r.bulkOperation.status };\n}\n\n/**\n * Where an export stands after a check. state: 'done' (url may be null: nothing to\n * export), 'wait' (check again), or 'failed' (with the reason).\n */\nfunction readBulkStatus(reply, check, what, maxChecks = BULK_MAX_CHECKS) {\n  const op = readGraphql(reply, what).bulkOperation;\n  if (!op) return { state: 'failed', error: `${what}: Shopify doesn't know this export` };\n  if (op.status === 'COMPLETED') return { state: 'done', url: op.url || null, objects: Number(op.objectCount || 0) };\n  if (['CREATED', 'RUNNING'].includes(op.status)) {\n    if (check + 1 >= maxChecks) return { state: 'failed', error: `${what}: still running after ${maxChecks} checks` };\n    return { state: 'wait', status: op.status, objects: Number(op.objectCount || 0) };\n  }\n  return { state: 'failed', error: `${what}: ${op.status.toLowerCase()}${op.errorCode ? ` (${op.errorCode})` : ''}` };\n}\n\n/** JSONL from a bulk export: one object per line. */\nfunction parseJsonl(text) {\n  return String(text ?? '')\n    .split('\\n')\n    .filter((line) => line.trim())\n    .map((line) => JSON.parse(line));\n}\n\nconst typeOf = (gid) => String(gid).split('/')[3];\n\n/** Rows for sync_catalog. SKUs are made unique: blank ones get one from the variant ID. */\nfunction catalogRows(text) {\n  const products = [];\n  const variants = [];\n  const seen = new Set();\n  for (const row of parseJsonl(text)) {\n    const kind = typeOf(row.id);\n    if (kind === 'Product') {\n      products.push({\n        id: gidNum(row.id),\n        title: row.title,\n        product_type: row.productType || '',\n        is_bundle: /bundle/i.test(row.productType || ''),\n        status: String(row.status || 'ACTIVE').toLowerCase(),\n        created_at: row.createdAt,\n      });\n    } else if (kind === 'ProductVariant') {\n      const id = gidNum(row.id);\n      let sku = String(row.sku || '').trim() || `variant-${id}`;\n      if (seen.has(sku)) sku = `${sku}#${id}`;\n      seen.add(sku);\n      const cost = row.inventoryItem?.unitCost?.amount;\n      variants.push({\n        id,\n        product_id: gidNum(row.__parentId),\n        sku,\n        title: row.title || 'Default Title',\n        price: fromCents(cents(row.price)),\n        cost: cost === undefined || cost === null ? null : fromCents(cents(cost)),\n        created_at: row.createdAt,\n        available: row.inventoryItem?.tracked === false || row.inventoryQuantity === null || row.inventoryQuantity === undefined\n          ? null\n          : Number(row.inventoryQuantity),\n      });\n    }\n  }\n  return { products, variants };\n}\n\n/**\n * Orders from the export, as sync_orders wants them (refunds still to come).\n * Test orders are left out, as Shopify's reports do.\n */\nfunction readOrders(text) {\n  const orders = new Map();\n  const refundIds = [];\n  let testOrders = 0;\n  const rows = parseJsonl(text);\n  for (const row of rows) {\n    if (row.__parentId || typeOf(row.id) !== 'Order') continue;\n    if (row.test) {\n      testOrders += 1;\n      continue;\n    }\n    const digits = String(row.name || '').replace(/\\D/g, '');\n    orders.set(row.id, {\n      id: gidNum(row.id),\n      order_number: digits ? Number(digits.slice(-9)) : 0,\n      // processedAt is the order's real date (imported orders get createdAt = import time); Shopify's reports use it.\n      created_at: row.processedAt || row.createdAt,\n      currency: null, // set below from the store\n      subtotal_cents: 0,\n      discount_cents: 0,\n      total_shipping: fromCents(shopCents(row.totalShippingPriceSet)),\n      total_tax: fromCents(shopCents(row.totalTaxSet)),\n      total_price: fromCents(shopCents(row.totalPriceSet)),\n      discount_code: (row.discountCodes || [])[0] || null,\n      financial_status: String(row.displayFinancialStatus || 'PAID').toLowerCase(),\n      cancelled_at: row.cancelledAt || null,\n      customer: row.customer ? { id: gidNum(row.customer.id), created_at: row.customer.createdAt } : null,\n      lines: [],\n      refunds: [],\n    });\n    for (const r of row.refunds || []) refundIds.push(r.id);\n  }\n  for (const row of rows) {\n    if (!row.__parentId || typeOf(row.id) !== 'LineItem') continue;\n    const order = orders.get(row.__parentId);\n    // Gift cards are money held for later, not sales (Shopify leaves them out of its reports too).\n    if (!order || !(Number(row.quantity) > 0) || row.isGiftCard) continue;\n    const unit = shopCents(row.originalUnitPriceSet);\n    const discount = (row.discountAllocations || []).reduce((s, a) => s + shopCents(a.allocatedAmountSet), 0);\n    order.subtotal_cents += unit * Number(row.quantity);\n    order.discount_cents += discount;\n    order.lines.push({\n      id: gidNum(row.id),\n      product_id: row.variant?.product?.id ? gidNum(row.variant.product.id) : null,\n      variant_id: row.variant?.id ? gidNum(row.variant.id) : null,\n      sku: String(row.sku || '').trim(),\n      quantity: Number(row.quantity),\n      unit_price: fromCents(unit),\n      discount_amount: fromCents(discount),\n    });\n  }\n  const list = [...orders.values()].map(({ subtotal_cents: s, discount_cents: d, ...o }) => ({\n    ...o, subtotal_price: fromCents(s), total_discounts: fromCents(d),\n  }));\n  return { orders: list, refundIds, testOrders };\n}\n\n/** Refund IDs to read, a few per request. */\nfunction refundRequests(refundIds, size = REFUNDS_PER_REQUEST) {\n  const out = [];\n  for (let i = 0; i < refundIds.length; i += size) {\n    out.push({ body: graphqlBody(REFUNDS_QUERY, { ids: refundIds.slice(i, i + size) }) });\n  }\n  return out;\n}\n\n/** Refund lines by order ID, from the replies to refundRequests(). */\nfunction readRefunds(replies) {\n  const byOrder = new Map();\n  for (const reply of replies) {\n    for (const refund of readGraphql(reply, 'Refunds').nodes || []) {\n      if (!refund) continue;\n      if (refund.refundLineItems?.pageInfo?.hasNextPage) {\n        throw new Error(`Refund ${refund.id} has more than 50 lines; the sync doesn't read those yet.`);\n      }\n      const orderId = gidNum(refund.order.id);\n      if (!byOrder.has(orderId)) byOrder.set(orderId, []);\n      for (const line of refund.refundLineItems?.nodes || []) {\n        if (!(Number(line.quantity) > 0)) continue;\n        byOrder.get(orderId).push({\n          id: gidNum(line.id),\n          order_line_id: gidNum(line.lineItem.id),\n          created_at: refund.createdAt,\n          quantity: Number(line.quantity),\n          amount: fromCents(shopCents(line.subtotalSet)),\n        });\n      }\n    }\n  }\n  return byOrder;\n}\n\n/** Orders with their refunds and the store currency, in batches for sync_orders. */\nfunction orderBatches(orders, refundsByOrder, currency, size = ORDERS_PER_BATCH) {\n  const full = orders.map((o) => ({ ...o, currency, refunds: refundsByOrder.get(o.id) || [] }));\n  const out = [];\n  for (let i = 0; i < full.length; i += size) out.push(full.slice(i, i + size));\n  return out;\n}\n\n/** One line for the run record and the Run now reply. */\nfunction syncSummary(detail) {\n  const n = (x) => Number(x || 0).toLocaleString('en-US');\n  const parts = [\n    `${n(detail.orders)} orders`,\n    `${n(detail.lines)} lines`,\n    `${n(detail.refund_lines)} refund lines`,\n    `${n(detail.variants)} variants`,\n  ];\n  if (detail.test_orders) parts.push(`${n(detail.test_orders)} test orders skipped`);\n  if (detail.removed_product_lines) parts.push(`${n(detail.removed_product_lines)} lines of removed products`);\n  return parts.join(', ');\n}\n\nif (typeof module !== 'undefined' && module.exports) {\n  module.exports = {\n    SHOPIFY_API_VERSION, BULK_MAX_CHECKS, REFUNDS_PER_REQUEST, ORDERS_PER_BATCH,\n    SHOP_QUERY, BULK_RUN_MUTATION, BULK_STATUS_QUERY, CATALOG_EXPORT, REFUNDS_QUERY,\n    ordersExport, graphqlBody, gidNum, readGraphql, readShop, readBulkStart, readBulkStatus, parseJsonl,\n    catalogRows, readOrders, refundRequests, readRefunds, orderBatches, syncSummary,\n  };\n}\n\n// Products, variants, costs and stock, as rows for sync_catalog.\nconst begin = $('Start sync').first().json;\nreturn [{ json: { body: { p_run_id: begin.run_id, p_catalog: catalogRows($input.first().json.data), p_snapshot_date: begin.snapshot_date } } }];"
+      }
+    },
+    {
+      "id": "54757d71-2807-5dbb-a1be-6af88e2d8043",
+      "name": "Save catalog",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3600,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').first().json.supabase_url }}/rest/v1/rpc/sync_catalog",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "supabaseApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Profile",
+              "value": "={{ $('Config').first().json.schema }}"
+            },
+            {
+              "name": "Accept-Profile",
+              "value": "={{ $('Config').first().json.schema }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "ca2e6467-485d-570a-a07a-814b50337cfe",
+      "name": "Build orders export",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        540
+      ],
+      "parameters": {
+        "jsCode": "// Shopify sync: the GraphQL the workflow sends and the code that turns Shopify's\n// answers into rows for shelf.sync_catalog() and shelf.sync_orders().\n//\n// The catalog and the orders come from bulk operations (one JSONL file each, no\n// query cost limit, any store size). Child rows in the file point at their parent\n// with __parentId. Refund lines can't be in an order export (Shopify doesn't allow\n// a connection inside a list), so they are read afterwards, a few refunds at a time.\n//\n// Money is the shop's currency (shopMoney). Every amount is summed in cents.\n\nconst SHOPIFY_API_VERSION = '2026-10';\nconst BULK_MAX_CHECKS = 60;       // checks 20 seconds apart: about 20 minutes per export\nconst REFUNDS_PER_REQUEST = 4;    // keeps each refund request under Shopify's 1,000-point query limit\nconst ORDERS_PER_BATCH = 200;     // orders per call to sync_orders\n\nconst SHOP_QUERY = '{ shop { name ianaTimezone currencyCode } }';\n\nconst BULK_RUN_MUTATION = `mutation run($query: String!) {\n  bulkOperationRunQuery(query: $query) { bulkOperation { id status } userErrors { field message } }\n}`;\n\nconst BULK_STATUS_QUERY = `query status($id: ID!) {\n  bulkOperation(id: $id) { id status errorCode objectCount url partialDataUrl }\n}`;\n\nconst CATALOG_EXPORT = `{\n  products {\n    edges { node {\n      id title productType status createdAt\n      variants { edges { node {\n        id sku title price createdAt inventoryQuantity\n        inventoryItem { tracked unitCost { amount } }\n      } } }\n    } }\n  }\n}`;\n\nconst REFUNDS_QUERY = `query refunds($ids: [ID!]!) {\n  nodes(ids: $ids) {\n    ... on Refund {\n      id createdAt\n      order { id }\n      refundLineItems(first: 50) {\n        pageInfo { hasNextPage }\n        nodes { id quantity lineItem { id } subtotalSet { shopMoney { amount } } }\n      }\n    }\n  }\n}`;\n\n/** Orders changed since `since` (ISO time), or every order the app may read when since is empty. */\nfunction ordersExport(since) {\n  const filter = since ? `(query: \"updated_at:>='${new Date(since).toISOString()}'\")` : '';\n  return `{\n  orders${filter} {\n    edges { node {\n      id name createdAt processedAt cancelledAt test displayFinancialStatus discountCodes\n      customer { id createdAt }\n      totalShippingPriceSet { shopMoney { amount } }\n      totalTaxSet { shopMoney { amount } }\n      totalPriceSet { shopMoney { amount } }\n      refunds { id createdAt }\n      lineItems { edges { node {\n        id sku quantity isGiftCard\n        variant { id product { id } }\n        originalUnitPriceSet { shopMoney { amount } }\n        discountAllocations { allocatedAmountSet { shopMoney { amount } } }\n      } } }\n    } }\n  }\n}`;\n}\n\nconst graphqlBody = (query, variables) => (variables ? { query, variables } : { query });\n\n/** 'gid://shopify/Order/5523' -> 5523 */\nfunction gidNum(gid) {\n  const n = Number(String(gid ?? '').split('/').pop());\n  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`Unexpected Shopify ID: ${gid}`);\n  return n;\n}\n\nconst cents = (x) => Math.round(Number(x ?? 0) * 100);\nconst fromCents = (c) => c / 100;\nconst shopCents = (set) => cents(set?.shopMoney?.amount);\n\n/** The data of a GraphQL reply, or an error naming what Shopify said. */\nfunction readGraphql(reply, what = 'Shopify') {\n  if (!reply || typeof reply !== 'object') throw new Error(`${what}: empty reply`);\n  if (Array.isArray(reply.errors) && reply.errors.length) {\n    throw new Error(`${what}: ${reply.errors.map((e) => e.message).join('; ')}`.slice(0, 400));\n  }\n  if (typeof reply.errors === 'string') throw new Error(`${what}: ${reply.errors}`.slice(0, 400));\n  if (!reply.data) throw new Error(`${what}: no data in the reply`);\n  return reply.data;\n}\n\nfunction readShop(reply) {\n  const shop = readGraphql(reply, 'Shop details').shop;\n  return { name: shop.name, timezone: shop.ianaTimezone, currency: shop.currencyCode };\n}\n\nfunction readBulkStart(reply, what) {\n  const r = readGraphql(reply, what).bulkOperationRunQuery;\n  if (r.userErrors?.length) throw new Error(`${what}: ${r.userErrors.map((e) => e.message).join('; ')}`);\n  return { id: r.bulkOperation.id, status: r.bulkOperation.status };\n}\n\n/**\n * Where an export stands after a check. state: 'done' (url may be null: nothing to\n * export), 'wait' (check again), or 'failed' (with the reason).\n */\nfunction readBulkStatus(reply, check, what, maxChecks = BULK_MAX_CHECKS) {\n  const op = readGraphql(reply, what).bulkOperation;\n  if (!op) return { state: 'failed', error: `${what}: Shopify doesn't know this export` };\n  if (op.status === 'COMPLETED') return { state: 'done', url: op.url || null, objects: Number(op.objectCount || 0) };\n  if (['CREATED', 'RUNNING'].includes(op.status)) {\n    if (check + 1 >= maxChecks) return { state: 'failed', error: `${what}: still running after ${maxChecks} checks` };\n    return { state: 'wait', status: op.status, objects: Number(op.objectCount || 0) };\n  }\n  return { state: 'failed', error: `${what}: ${op.status.toLowerCase()}${op.errorCode ? ` (${op.errorCode})` : ''}` };\n}\n\n/** JSONL from a bulk export: one object per line. */\nfunction parseJsonl(text) {\n  return String(text ?? '')\n    .split('\\n')\n    .filter((line) => line.trim())\n    .map((line) => JSON.parse(line));\n}\n\nconst typeOf = (gid) => String(gid).split('/')[3];\n\n/** Rows for sync_catalog. SKUs are made unique: blank ones get one from the variant ID. */\nfunction catalogRows(text) {\n  const products = [];\n  const variants = [];\n  const seen = new Set();\n  for (const row of parseJsonl(text)) {\n    const kind = typeOf(row.id);\n    if (kind === 'Product') {\n      products.push({\n        id: gidNum(row.id),\n        title: row.title,\n        product_type: row.productType || '',\n        is_bundle: /bundle/i.test(row.productType || ''),\n        status: String(row.status || 'ACTIVE').toLowerCase(),\n        created_at: row.createdAt,\n      });\n    } else if (kind === 'ProductVariant') {\n      const id = gidNum(row.id);\n      let sku = String(row.sku || '').trim() || `variant-${id}`;\n      if (seen.has(sku)) sku = `${sku}#${id}`;\n      seen.add(sku);\n      const cost = row.inventoryItem?.unitCost?.amount;\n      variants.push({\n        id,\n        product_id: gidNum(row.__parentId),\n        sku,\n        title: row.title || 'Default Title',\n        price: fromCents(cents(row.price)),\n        cost: cost === undefined || cost === null ? null : fromCents(cents(cost)),\n        created_at: row.createdAt,\n        available: row.inventoryItem?.tracked === false || row.inventoryQuantity === null || row.inventoryQuantity === undefined\n          ? null\n          : Number(row.inventoryQuantity),\n      });\n    }\n  }\n  return { products, variants };\n}\n\n/**\n * Orders from the export, as sync_orders wants them (refunds still to come).\n * Test orders are left out, as Shopify's reports do.\n */\nfunction readOrders(text) {\n  const orders = new Map();\n  const refundIds = [];\n  let testOrders = 0;\n  const rows = parseJsonl(text);\n  for (const row of rows) {\n    if (row.__parentId || typeOf(row.id) !== 'Order') continue;\n    if (row.test) {\n      testOrders += 1;\n      continue;\n    }\n    const digits = String(row.name || '').replace(/\\D/g, '');\n    orders.set(row.id, {\n      id: gidNum(row.id),\n      order_number: digits ? Number(digits.slice(-9)) : 0,\n      // processedAt is the order's real date (imported orders get createdAt = import time); Shopify's reports use it.\n      created_at: row.processedAt || row.createdAt,\n      currency: null, // set below from the store\n      subtotal_cents: 0,\n      discount_cents: 0,\n      total_shipping: fromCents(shopCents(row.totalShippingPriceSet)),\n      total_tax: fromCents(shopCents(row.totalTaxSet)),\n      total_price: fromCents(shopCents(row.totalPriceSet)),\n      discount_code: (row.discountCodes || [])[0] || null,\n      financial_status: String(row.displayFinancialStatus || 'PAID').toLowerCase(),\n      cancelled_at: row.cancelledAt || null,\n      customer: row.customer ? { id: gidNum(row.customer.id), created_at: row.customer.createdAt } : null,\n      lines: [],\n      refunds: [],\n    });\n    for (const r of row.refunds || []) refundIds.push(r.id);\n  }\n  for (const row of rows) {\n    if (!row.__parentId || typeOf(row.id) !== 'LineItem') continue;\n    const order = orders.get(row.__parentId);\n    // Gift cards are money held for later, not sales (Shopify leaves them out of its reports too).\n    if (!order || !(Number(row.quantity) > 0) || row.isGiftCard) continue;\n    const unit = shopCents(row.originalUnitPriceSet);\n    const discount = (row.discountAllocations || []).reduce((s, a) => s + shopCents(a.allocatedAmountSet), 0);\n    order.subtotal_cents += unit * Number(row.quantity);\n    order.discount_cents += discount;\n    order.lines.push({\n      id: gidNum(row.id),\n      product_id: row.variant?.product?.id ? gidNum(row.variant.product.id) : null,\n      variant_id: row.variant?.id ? gidNum(row.variant.id) : null,\n      sku: String(row.sku || '').trim(),\n      quantity: Number(row.quantity),\n      unit_price: fromCents(unit),\n      discount_amount: fromCents(discount),\n    });\n  }\n  const list = [...orders.values()].map(({ subtotal_cents: s, discount_cents: d, ...o }) => ({\n    ...o, subtotal_price: fromCents(s), total_discounts: fromCents(d),\n  }));\n  return { orders: list, refundIds, testOrders };\n}\n\n/** Refund IDs to read, a few per request. */\nfunction refundRequests(refundIds, size = REFUNDS_PER_REQUEST) {\n  const out = [];\n  for (let i = 0; i < refundIds.length; i += size) {\n    out.push({ body: graphqlBody(REFUNDS_QUERY, { ids: refundIds.slice(i, i + size) }) });\n  }\n  return out;\n}\n\n/** Refund lines by order ID, from the replies to refundRequests(). */\nfunction readRefunds(replies) {\n  const byOrder = new Map();\n  for (const reply of replies) {\n    for (const refund of readGraphql(reply, 'Refunds').nodes || []) {\n      if (!refund) continue;\n      if (refund.refundLineItems?.pageInfo?.hasNextPage) {\n        throw new Error(`Refund ${refund.id} has more than 50 lines; the sync doesn't read those yet.`);\n      }\n      const orderId = gidNum(refund.order.id);\n      if (!byOrder.has(orderId)) byOrder.set(orderId, []);\n      for (const line of refund.refundLineItems?.nodes || []) {\n        if (!(Number(line.quantity) > 0)) continue;\n        byOrder.get(orderId).push({\n          id: gidNum(line.id),\n          order_line_id: gidNum(line.lineItem.id),\n          created_at: refund.createdAt,\n          quantity: Number(line.quantity),\n          amount: fromCents(shopCents(line.subtotalSet)),\n        });\n      }\n    }\n  }\n  return byOrder;\n}\n\n/** Orders with their refunds and the store currency, in batches for sync_orders. */\nfunction orderBatches(orders, refundsByOrder, currency, size = ORDERS_PER_BATCH) {\n  const full = orders.map((o) => ({ ...o, currency, refunds: refundsByOrder.get(o.id) || [] }));\n  const out = [];\n  for (let i = 0; i < full.length; i += size) out.push(full.slice(i, i + size));\n  return out;\n}\n\n/** One line for the run record and the Run now reply. */\nfunction syncSummary(detail) {\n  const n = (x) => Number(x || 0).toLocaleString('en-US');\n  const parts = [\n    `${n(detail.orders)} orders`,\n    `${n(detail.lines)} lines`,\n    `${n(detail.refund_lines)} refund lines`,\n    `${n(detail.variants)} variants`,\n  ];\n  if (detail.test_orders) parts.push(`${n(detail.test_orders)} test orders skipped`);\n  if (detail.removed_product_lines) parts.push(`${n(detail.removed_product_lines)} lines of removed products`);\n  return parts.join(', ');\n}\n\nif (typeof module !== 'undefined' && module.exports) {\n  module.exports = {\n    SHOPIFY_API_VERSION, BULK_MAX_CHECKS, REFUNDS_PER_REQUEST, ORDERS_PER_BATCH,\n    SHOP_QUERY, BULK_RUN_MUTATION, BULK_STATUS_QUERY, CATALOG_EXPORT, REFUNDS_QUERY,\n    ordersExport, graphqlBody, gidNum, readGraphql, readShop, readBulkStart, readBulkStatus, parseJsonl,\n    catalogRows, readOrders, refundRequests, readRefunds, orderBatches, syncSummary,\n  };\n}\n\n// Orders changed since the last good sync (every order on the first one).\nconst begin = $('Start sync').first().json;\nreturn [{ json: { body: graphqlBody(BULK_RUN_MUTATION, { query: ordersExport(begin.since) }) } }];"
+      }
+    },
+    {
+      "id": "c3c7892c-580e-5043-a7f1-578182da6b6b",
+      "name": "Start orders export",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1920,
+        540
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://' + $('Config').first().json.shop + '/admin/api/' + $('Config').first().json.api_version + '/graphql.json' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Shopify-Access-Token",
+              "value": "={{ $('Get token').first().json.access_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 60000
+        }
+      }
+    },
+    {
+      "id": "33fb50da-bfeb-5e61-a184-7f10bb4a9612",
+      "name": "Orders export started",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        540
+      ],
+      "parameters": {
+        "jsCode": "// Shopify sync: the GraphQL the workflow sends and the code that turns Shopify's\n// answers into rows for shelf.sync_catalog() and shelf.sync_orders().\n//\n// The catalog and the orders come from bulk operations (one JSONL file each, no\n// query cost limit, any store size). Child rows in the file point at their parent\n// with __parentId. Refund lines can't be in an order export (Shopify doesn't allow\n// a connection inside a list), so they are read afterwards, a few refunds at a time.\n//\n// Money is the shop's currency (shopMoney). Every amount is summed in cents.\n\nconst SHOPIFY_API_VERSION = '2026-10';\nconst BULK_MAX_CHECKS = 60;       // checks 20 seconds apart: about 20 minutes per export\nconst REFUNDS_PER_REQUEST = 4;    // keeps each refund request under Shopify's 1,000-point query limit\nconst ORDERS_PER_BATCH = 200;     // orders per call to sync_orders\n\nconst SHOP_QUERY = '{ shop { name ianaTimezone currencyCode } }';\n\nconst BULK_RUN_MUTATION = `mutation run($query: String!) {\n  bulkOperationRunQuery(query: $query) { bulkOperation { id status } userErrors { field message } }\n}`;\n\nconst BULK_STATUS_QUERY = `query status($id: ID!) {\n  bulkOperation(id: $id) { id status errorCode objectCount url partialDataUrl }\n}`;\n\nconst CATALOG_EXPORT = `{\n  products {\n    edges { node {\n      id title productType status createdAt\n      variants { edges { node {\n        id sku title price createdAt inventoryQuantity\n        inventoryItem { tracked unitCost { amount } }\n      } } }\n    } }\n  }\n}`;\n\nconst REFUNDS_QUERY = `query refunds($ids: [ID!]!) {\n  nodes(ids: $ids) {\n    ... on Refund {\n      id createdAt\n      order { id }\n      refundLineItems(first: 50) {\n        pageInfo { hasNextPage }\n        nodes { id quantity lineItem { id } subtotalSet { shopMoney { amount } } }\n      }\n    }\n  }\n}`;\n\n/** Orders changed since `since` (ISO time), or every order the app may read when since is empty. */\nfunction ordersExport(since) {\n  const filter = since ? `(query: \"updated_at:>='${new Date(since).toISOString()}'\")` : '';\n  return `{\n  orders${filter} {\n    edges { node {\n      id name createdAt processedAt cancelledAt test displayFinancialStatus discountCodes\n      customer { id createdAt }\n      totalShippingPriceSet { shopMoney { amount } }\n      totalTaxSet { shopMoney { amount } }\n      totalPriceSet { shopMoney { amount } }\n      refunds { id createdAt }\n      lineItems { edges { node {\n        id sku quantity isGiftCard\n        variant { id product { id } }\n        originalUnitPriceSet { shopMoney { amount } }\n        discountAllocations { allocatedAmountSet { shopMoney { amount } } }\n      } } }\n    } }\n  }\n}`;\n}\n\nconst graphqlBody = (query, variables) => (variables ? { query, variables } : { query });\n\n/** 'gid://shopify/Order/5523' -> 5523 */\nfunction gidNum(gid) {\n  const n = Number(String(gid ?? '').split('/').pop());\n  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`Unexpected Shopify ID: ${gid}`);\n  return n;\n}\n\nconst cents = (x) => Math.round(Number(x ?? 0) * 100);\nconst fromCents = (c) => c / 100;\nconst shopCents = (set) => cents(set?.shopMoney?.amount);\n\n/** The data of a GraphQL reply, or an error naming what Shopify said. */\nfunction readGraphql(reply, what = 'Shopify') {\n  if (!reply || typeof reply !== 'object') throw new Error(`${what}: empty reply`);\n  if (Array.isArray(reply.errors) && reply.errors.length) {\n    throw new Error(`${what}: ${reply.errors.map((e) => e.message).join('; ')}`.slice(0, 400));\n  }\n  if (typeof reply.errors === 'string') throw new Error(`${what}: ${reply.errors}`.slice(0, 400));\n  if (!reply.data) throw new Error(`${what}: no data in the reply`);\n  return reply.data;\n}\n\nfunction readShop(reply) {\n  const shop = readGraphql(reply, 'Shop details').shop;\n  return { name: shop.name, timezone: shop.ianaTimezone, currency: shop.currencyCode };\n}\n\nfunction readBulkStart(reply, what) {\n  const r = readGraphql(reply, what).bulkOperationRunQuery;\n  if (r.userErrors?.length) throw new Error(`${what}: ${r.userErrors.map((e) => e.message).join('; ')}`);\n  return { id: r.bulkOperation.id, status: r.bulkOperation.status };\n}\n\n/**\n * Where an export stands after a check. state: 'done' (url may be null: nothing to\n * export), 'wait' (check again), or 'failed' (with the reason).\n */\nfunction readBulkStatus(reply, check, what, maxChecks = BULK_MAX_CHECKS) {\n  const op = readGraphql(reply, what).bulkOperation;\n  if (!op) return { state: 'failed', error: `${what}: Shopify doesn't know this export` };\n  if (op.status === 'COMPLETED') return { state: 'done', url: op.url || null, objects: Number(op.objectCount || 0) };\n  if (['CREATED', 'RUNNING'].includes(op.status)) {\n    if (check + 1 >= maxChecks) return { state: 'failed', error: `${what}: still running after ${maxChecks} checks` };\n    return { state: 'wait', status: op.status, objects: Number(op.objectCount || 0) };\n  }\n  return { state: 'failed', error: `${what}: ${op.status.toLowerCase()}${op.errorCode ? ` (${op.errorCode})` : ''}` };\n}\n\n/** JSONL from a bulk export: one object per line. */\nfunction parseJsonl(text) {\n  return String(text ?? '')\n    .split('\\n')\n    .filter((line) => line.trim())\n    .map((line) => JSON.parse(line));\n}\n\nconst typeOf = (gid) => String(gid).split('/')[3];\n\n/** Rows for sync_catalog. SKUs are made unique: blank ones get one from the variant ID. */\nfunction catalogRows(text) {\n  const products = [];\n  const variants = [];\n  const seen = new Set();\n  for (const row of parseJsonl(text)) {\n    const kind = typeOf(row.id);\n    if (kind === 'Product') {\n      products.push({\n        id: gidNum(row.id),\n        title: row.title,\n        product_type: row.productType || '',\n        is_bundle: /bundle/i.test(row.productType || ''),\n        status: String(row.status || 'ACTIVE').toLowerCase(),\n        created_at: row.createdAt,\n      });\n    } else if (kind === 'ProductVariant') {\n      const id = gidNum(row.id);\n      let sku = String(row.sku || '').trim() || `variant-${id}`;\n      if (seen.has(sku)) sku = `${sku}#${id}`;\n      seen.add(sku);\n      const cost = row.inventoryItem?.unitCost?.amount;\n      variants.push({\n        id,\n        product_id: gidNum(row.__parentId),\n        sku,\n        title: row.title || 'Default Title',\n        price: fromCents(cents(row.price)),\n        cost: cost === undefined || cost === null ? null : fromCents(cents(cost)),\n        created_at: row.createdAt,\n        available: row.inventoryItem?.tracked === false || row.inventoryQuantity === null || row.inventoryQuantity === undefined\n          ? null\n          : Number(row.inventoryQuantity),\n      });\n    }\n  }\n  return { products, variants };\n}\n\n/**\n * Orders from the export, as sync_orders wants them (refunds still to come).\n * Test orders are left out, as Shopify's reports do.\n */\nfunction readOrders(text) {\n  const orders = new Map();\n  const refundIds = [];\n  let testOrders = 0;\n  const rows = parseJsonl(text);\n  for (const row of rows) {\n    if (row.__parentId || typeOf(row.id) !== 'Order') continue;\n    if (row.test) {\n      testOrders += 1;\n      continue;\n    }\n    const digits = String(row.name || '').replace(/\\D/g, '');\n    orders.set(row.id, {\n      id: gidNum(row.id),\n      order_number: digits ? Number(digits.slice(-9)) : 0,\n      // processedAt is the order's real date (imported orders get createdAt = import time); Shopify's reports use it.\n      created_at: row.processedAt || row.createdAt,\n      currency: null, // set below from the store\n      subtotal_cents: 0,\n      discount_cents: 0,\n      total_shipping: fromCents(shopCents(row.totalShippingPriceSet)),\n      total_tax: fromCents(shopCents(row.totalTaxSet)),\n      total_price: fromCents(shopCents(row.totalPriceSet)),\n      discount_code: (row.discountCodes || [])[0] || null,\n      financial_status: String(row.displayFinancialStatus || 'PAID').toLowerCase(),\n      cancelled_at: row.cancelledAt || null,\n      customer: row.customer ? { id: gidNum(row.customer.id), created_at: row.customer.createdAt } : null,\n      lines: [],\n      refunds: [],\n    });\n    for (const r of row.refunds || []) refundIds.push(r.id);\n  }\n  for (const row of rows) {\n    if (!row.__parentId || typeOf(row.id) !== 'LineItem') continue;\n    const order = orders.get(row.__parentId);\n    // Gift cards are money held for later, not sales (Shopify leaves them out of its reports too).\n    if (!order || !(Number(row.quantity) > 0) || row.isGiftCard) continue;\n    const unit = shopCents(row.originalUnitPriceSet);\n    const discount = (row.discountAllocations || []).reduce((s, a) => s + shopCents(a.allocatedAmountSet), 0);\n    order.subtotal_cents += unit * Number(row.quantity);\n    order.discount_cents += discount;\n    order.lines.push({\n      id: gidNum(row.id),\n      product_id: row.variant?.product?.id ? gidNum(row.variant.product.id) : null,\n      variant_id: row.variant?.id ? gidNum(row.variant.id) : null,\n      sku: String(row.sku || '').trim(),\n      quantity: Number(row.quantity),\n      unit_price: fromCents(unit),\n      discount_amount: fromCents(discount),\n    });\n  }\n  const list = [...orders.values()].map(({ subtotal_cents: s, discount_cents: d, ...o }) => ({\n    ...o, subtotal_price: fromCents(s), total_discounts: fromCents(d),\n  }));\n  return { orders: list, refundIds, testOrders };\n}\n\n/** Refund IDs to read, a few per request. */\nfunction refundRequests(refundIds, size = REFUNDS_PER_REQUEST) {\n  const out = [];\n  for (let i = 0; i < refundIds.length; i += size) {\n    out.push({ body: graphqlBody(REFUNDS_QUERY, { ids: refundIds.slice(i, i + size) }) });\n  }\n  return out;\n}\n\n/** Refund lines by order ID, from the replies to refundRequests(). */\nfunction readRefunds(replies) {\n  const byOrder = new Map();\n  for (const reply of replies) {\n    for (const refund of readGraphql(reply, 'Refunds').nodes || []) {\n      if (!refund) continue;\n      if (refund.refundLineItems?.pageInfo?.hasNextPage) {\n        throw new Error(`Refund ${refund.id} has more than 50 lines; the sync doesn't read those yet.`);\n      }\n      const orderId = gidNum(refund.order.id);\n      if (!byOrder.has(orderId)) byOrder.set(orderId, []);\n      for (const line of refund.refundLineItems?.nodes || []) {\n        if (!(Number(line.quantity) > 0)) continue;\n        byOrder.get(orderId).push({\n          id: gidNum(line.id),\n          order_line_id: gidNum(line.lineItem.id),\n          created_at: refund.createdAt,\n          quantity: Number(line.quantity),\n          amount: fromCents(shopCents(line.subtotalSet)),\n        });\n      }\n    }\n  }\n  return byOrder;\n}\n\n/** Orders with their refunds and the store currency, in batches for sync_orders. */\nfunction orderBatches(orders, refundsByOrder, currency, size = ORDERS_PER_BATCH) {\n  const full = orders.map((o) => ({ ...o, currency, refunds: refundsByOrder.get(o.id) || [] }));\n  const out = [];\n  for (let i = 0; i < full.length; i += size) out.push(full.slice(i, i + size));\n  return out;\n}\n\n/** One line for the run record and the Run now reply. */\nfunction syncSummary(detail) {\n  const n = (x) => Number(x || 0).toLocaleString('en-US');\n  const parts = [\n    `${n(detail.orders)} orders`,\n    `${n(detail.lines)} lines`,\n    `${n(detail.refund_lines)} refund lines`,\n    `${n(detail.variants)} variants`,\n  ];\n  if (detail.test_orders) parts.push(`${n(detail.test_orders)} test orders skipped`);\n  if (detail.removed_product_lines) parts.push(`${n(detail.removed_product_lines)} lines of removed products`);\n  return parts.join(', ');\n}\n\nif (typeof module !== 'undefined' && module.exports) {\n  module.exports = {\n    SHOPIFY_API_VERSION, BULK_MAX_CHECKS, REFUNDS_PER_REQUEST, ORDERS_PER_BATCH,\n    SHOP_QUERY, BULK_RUN_MUTATION, BULK_STATUS_QUERY, CATALOG_EXPORT, REFUNDS_QUERY,\n    ordersExport, graphqlBody, gidNum, readGraphql, readShop, readBulkStart, readBulkStatus, parseJsonl,\n    catalogRows, readOrders, refundRequests, readRefunds, orderBatches, syncSummary,\n  };\n}\n\n// The export is running at Shopify. Ask how it's going every 20 seconds.\nconst started = readBulkStart($input.first().json, 'Orders export');\nreturn [{ json: { id: started.id, body: graphqlBody(BULK_STATUS_QUERY, { id: started.id }) } }];"
+      }
+    },
+    {
+      "id": "f6565a85-7705-5da8-af04-f270d1f4155d",
+      "name": "Wait for orders",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        2400,
+        540
+      ],
+      "parameters": {
+        "amount": 20,
+        "unit": "seconds"
+      },
+      "webhookId": "8091afec-e337-584e-a204-62e2a1a639c6"
+    },
+    {
+      "id": "1c688bfb-14b8-50af-a759-2c8172e2f4cd",
+      "name": "Check orders export",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2640,
+        540
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://' + $('Config').first().json.shop + '/admin/api/' + $('Config').first().json.api_version + '/graphql.json' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Shopify-Access-Token",
+              "value": "={{ $('Get token').first().json.access_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "4f69fb21-1032-59f7-ad34-49b52e58d857",
+      "name": "Orders status",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2880,
+        540
+      ],
+      "parameters": {
+        "jsCode": "// Shopify sync: the GraphQL the workflow sends and the code that turns Shopify's\n// answers into rows for shelf.sync_catalog() and shelf.sync_orders().\n//\n// The catalog and the orders come from bulk operations (one JSONL file each, no\n// query cost limit, any store size). Child rows in the file point at their parent\n// with __parentId. Refund lines can't be in an order export (Shopify doesn't allow\n// a connection inside a list), so they are read afterwards, a few refunds at a time.\n//\n// Money is the shop's currency (shopMoney). Every amount is summed in cents.\n\nconst SHOPIFY_API_VERSION = '2026-10';\nconst BULK_MAX_CHECKS = 60;       // checks 20 seconds apart: about 20 minutes per export\nconst REFUNDS_PER_REQUEST = 4;    // keeps each refund request under Shopify's 1,000-point query limit\nconst ORDERS_PER_BATCH = 200;     // orders per call to sync_orders\n\nconst SHOP_QUERY = '{ shop { name ianaTimezone currencyCode } }';\n\nconst BULK_RUN_MUTATION = `mutation run($query: String!) {\n  bulkOperationRunQuery(query: $query) { bulkOperation { id status } userErrors { field message } }\n}`;\n\nconst BULK_STATUS_QUERY = `query status($id: ID!) {\n  bulkOperation(id: $id) { id status errorCode objectCount url partialDataUrl }\n}`;\n\nconst CATALOG_EXPORT = `{\n  products {\n    edges { node {\n      id title productType status createdAt\n      variants { edges { node {\n        id sku title price createdAt inventoryQuantity\n        inventoryItem { tracked unitCost { amount } }\n      } } }\n    } }\n  }\n}`;\n\nconst REFUNDS_QUERY = `query refunds($ids: [ID!]!) {\n  nodes(ids: $ids) {\n    ... on Refund {\n      id createdAt\n      order { id }\n      refundLineItems(first: 50) {\n        pageInfo { hasNextPage }\n        nodes { id quantity lineItem { id } subtotalSet { shopMoney { amount } } }\n      }\n    }\n  }\n}`;\n\n/** Orders changed since `since` (ISO time), or every order the app may read when since is empty. */\nfunction ordersExport(since) {\n  const filter = since ? `(query: \"updated_at:>='${new Date(since).toISOString()}'\")` : '';\n  return `{\n  orders${filter} {\n    edges { node {\n      id name createdAt processedAt cancelledAt test displayFinancialStatus discountCodes\n      customer { id createdAt }\n      totalShippingPriceSet { shopMoney { amount } }\n      totalTaxSet { shopMoney { amount } }\n      totalPriceSet { shopMoney { amount } }\n      refunds { id createdAt }\n      lineItems { edges { node {\n        id sku quantity isGiftCard\n        variant { id product { id } }\n        originalUnitPriceSet { shopMoney { amount } }\n        discountAllocations { allocatedAmountSet { shopMoney { amount } } }\n      } } }\n    } }\n  }\n}`;\n}\n\nconst graphqlBody = (query, variables) => (variables ? { query, variables } : { query });\n\n/** 'gid://shopify/Order/5523' -> 5523 */\nfunction gidNum(gid) {\n  const n = Number(String(gid ?? '').split('/').pop());\n  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`Unexpected Shopify ID: ${gid}`);\n  return n;\n}\n\nconst cents = (x) => Math.round(Number(x ?? 0) * 100);\nconst fromCents = (c) => c / 100;\nconst shopCents = (set) => cents(set?.shopMoney?.amount);\n\n/** The data of a GraphQL reply, or an error naming what Shopify said. */\nfunction readGraphql(reply, what = 'Shopify') {\n  if (!reply || typeof reply !== 'object') throw new Error(`${what}: empty reply`);\n  if (Array.isArray(reply.errors) && reply.errors.length) {\n    throw new Error(`${what}: ${reply.errors.map((e) => e.message).join('; ')}`.slice(0, 400));\n  }\n  if (typeof reply.errors === 'string') throw new Error(`${what}: ${reply.errors}`.slice(0, 400));\n  if (!reply.data) throw new Error(`${what}: no data in the reply`);\n  return reply.data;\n}\n\nfunction readShop(reply) {\n  const shop = readGraphql(reply, 'Shop details').shop;\n  return { name: shop.name, timezone: shop.ianaTimezone, currency: shop.currencyCode };\n}\n\nfunction readBulkStart(reply, what) {\n  const r = readGraphql(reply, what).bulkOperationRunQuery;\n  if (r.userErrors?.length) throw new Error(`${what}: ${r.userErrors.map((e) => e.message).join('; ')}`);\n  return { id: r.bulkOperation.id, status: r.bulkOperation.status };\n}\n\n/**\n * Where an export stands after a check. state: 'done' (url may be null: nothing to\n * export), 'wait' (check again), or 'failed' (with the reason).\n */\nfunction readBulkStatus(reply, check, what, maxChecks = BULK_MAX_CHECKS) {\n  const op = readGraphql(reply, what).bulkOperation;\n  if (!op) return { state: 'failed', error: `${what}: Shopify doesn't know this export` };\n  if (op.status === 'COMPLETED') return { state: 'done', url: op.url || null, objects: Number(op.objectCount || 0) };\n  if (['CREATED', 'RUNNING'].includes(op.status)) {\n    if (check + 1 >= maxChecks) return { state: 'failed', error: `${what}: still running after ${maxChecks} checks` };\n    return { state: 'wait', status: op.status, objects: Number(op.objectCount || 0) };\n  }\n  return { state: 'failed', error: `${what}: ${op.status.toLowerCase()}${op.errorCode ? ` (${op.errorCode})` : ''}` };\n}\n\n/** JSONL from a bulk export: one object per line. */\nfunction parseJsonl(text) {\n  return String(text ?? '')\n    .split('\\n')\n    .filter((line) => line.trim())\n    .map((line) => JSON.parse(line));\n}\n\nconst typeOf = (gid) => String(gid).split('/')[3];\n\n/** Rows for sync_catalog. SKUs are made unique: blank ones get one from the variant ID. */\nfunction catalogRows(text) {\n  const products = [];\n  const variants = [];\n  const seen = new Set();\n  for (const row of parseJsonl(text)) {\n    const kind = typeOf(row.id);\n    if (kind === 'Product') {\n      products.push({\n        id: gidNum(row.id),\n        title: row.title,\n        product_type: row.productType || '',\n        is_bundle: /bundle/i.test(row.productType || ''),\n        status: String(row.status || 'ACTIVE').toLowerCase(),\n        created_at: row.createdAt,\n      });\n    } else if (kind === 'ProductVariant') {\n      const id = gidNum(row.id);\n      let sku = String(row.sku || '').trim() || `variant-${id}`;\n      if (seen.has(sku)) sku = `${sku}#${id}`;\n      seen.add(sku);\n      const cost = row.inventoryItem?.unitCost?.amount;\n      variants.push({\n        id,\n        product_id: gidNum(row.__parentId),\n        sku,\n        title: row.title || 'Default Title',\n        price: fromCents(cents(row.price)),\n        cost: cost === undefined || cost === null ? null : fromCents(cents(cost)),\n        created_at: row.createdAt,\n        available: row.inventoryItem?.tracked === false || row.inventoryQuantity === null || row.inventoryQuantity === undefined\n          ? null\n          : Number(row.inventoryQuantity),\n      });\n    }\n  }\n  return { products, variants };\n}\n\n/**\n * Orders from the export, as sync_orders wants them (refunds still to come).\n * Test orders are left out, as Shopify's reports do.\n */\nfunction readOrders(text) {\n  const orders = new Map();\n  const refundIds = [];\n  let testOrders = 0;\n  const rows = parseJsonl(text);\n  for (const row of rows) {\n    if (row.__parentId || typeOf(row.id) !== 'Order') continue;\n    if (row.test) {\n      testOrders += 1;\n      continue;\n    }\n    const digits = String(row.name || '').replace(/\\D/g, '');\n    orders.set(row.id, {\n      id: gidNum(row.id),\n      order_number: digits ? Number(digits.slice(-9)) : 0,\n      // processedAt is the order's real date (imported orders get createdAt = import time); Shopify's reports use it.\n      created_at: row.processedAt || row.createdAt,\n      currency: null, // set below from the store\n      subtotal_cents: 0,\n      discount_cents: 0,\n      total_shipping: fromCents(shopCents(row.totalShippingPriceSet)),\n      total_tax: fromCents(shopCents(row.totalTaxSet)),\n      total_price: fromCents(shopCents(row.totalPriceSet)),\n      discount_code: (row.discountCodes || [])[0] || null,\n      financial_status: String(row.displayFinancialStatus || 'PAID').toLowerCase(),\n      cancelled_at: row.cancelledAt || null,\n      customer: row.customer ? { id: gidNum(row.customer.id), created_at: row.customer.createdAt } : null,\n      lines: [],\n      refunds: [],\n    });\n    for (const r of row.refunds || []) refundIds.push(r.id);\n  }\n  for (const row of rows) {\n    if (!row.__parentId || typeOf(row.id) !== 'LineItem') continue;\n    const order = orders.get(row.__parentId);\n    // Gift cards are money held for later, not sales (Shopify leaves them out of its reports too).\n    if (!order || !(Number(row.quantity) > 0) || row.isGiftCard) continue;\n    const unit = shopCents(row.originalUnitPriceSet);\n    const discount = (row.discountAllocations || []).reduce((s, a) => s + shopCents(a.allocatedAmountSet), 0);\n    order.subtotal_cents += unit * Number(row.quantity);\n    order.discount_cents += discount;\n    order.lines.push({\n      id: gidNum(row.id),\n      product_id: row.variant?.product?.id ? gidNum(row.variant.product.id) : null,\n      variant_id: row.variant?.id ? gidNum(row.variant.id) : null,\n      sku: String(row.sku || '').trim(),\n      quantity: Number(row.quantity),\n      unit_price: fromCents(unit),\n      discount_amount: fromCents(discount),\n    });\n  }\n  const list = [...orders.values()].map(({ subtotal_cents: s, discount_cents: d, ...o }) => ({\n    ...o, subtotal_price: fromCents(s), total_discounts: fromCents(d),\n  }));\n  return { orders: list, refundIds, testOrders };\n}\n\n/** Refund IDs to read, a few per request. */\nfunction refundRequests(refundIds, size = REFUNDS_PER_REQUEST) {\n  const out = [];\n  for (let i = 0; i < refundIds.length; i += size) {\n    out.push({ body: graphqlBody(REFUNDS_QUERY, { ids: refundIds.slice(i, i + size) }) });\n  }\n  return out;\n}\n\n/** Refund lines by order ID, from the replies to refundRequests(). */\nfunction readRefunds(replies) {\n  const byOrder = new Map();\n  for (const reply of replies) {\n    for (const refund of readGraphql(reply, 'Refunds').nodes || []) {\n      if (!refund) continue;\n      if (refund.refundLineItems?.pageInfo?.hasNextPage) {\n        throw new Error(`Refund ${refund.id} has more than 50 lines; the sync doesn't read those yet.`);\n      }\n      const orderId = gidNum(refund.order.id);\n      if (!byOrder.has(orderId)) byOrder.set(orderId, []);\n      for (const line of refund.refundLineItems?.nodes || []) {\n        if (!(Number(line.quantity) > 0)) continue;\n        byOrder.get(orderId).push({\n          id: gidNum(line.id),\n          order_line_id: gidNum(line.lineItem.id),\n          created_at: refund.createdAt,\n          quantity: Number(line.quantity),\n          amount: fromCents(shopCents(line.subtotalSet)),\n        });\n      }\n    }\n  }\n  return byOrder;\n}\n\n/** Orders with their refunds and the store currency, in batches for sync_orders. */\nfunction orderBatches(orders, refundsByOrder, currency, size = ORDERS_PER_BATCH) {\n  const full = orders.map((o) => ({ ...o, currency, refunds: refundsByOrder.get(o.id) || [] }));\n  const out = [];\n  for (let i = 0; i < full.length; i += size) out.push(full.slice(i, i + size));\n  return out;\n}\n\n/** One line for the run record and the Run now reply. */\nfunction syncSummary(detail) {\n  const n = (x) => Number(x || 0).toLocaleString('en-US');\n  const parts = [\n    `${n(detail.orders)} orders`,\n    `${n(detail.lines)} lines`,\n    `${n(detail.refund_lines)} refund lines`,\n    `${n(detail.variants)} variants`,\n  ];\n  if (detail.test_orders) parts.push(`${n(detail.test_orders)} test orders skipped`);\n  if (detail.removed_product_lines) parts.push(`${n(detail.removed_product_lines)} lines of removed products`);\n  return parts.join(', ');\n}\n\nif (typeof module !== 'undefined' && module.exports) {\n  module.exports = {\n    SHOPIFY_API_VERSION, BULK_MAX_CHECKS, REFUNDS_PER_REQUEST, ORDERS_PER_BATCH,\n    SHOP_QUERY, BULK_RUN_MUTATION, BULK_STATUS_QUERY, CATALOG_EXPORT, REFUNDS_QUERY,\n    ordersExport, graphqlBody, gidNum, readGraphql, readShop, readBulkStart, readBulkStatus, parseJsonl,\n    catalogRows, readOrders, refundRequests, readRefunds, orderBatches, syncSummary,\n  };\n}\n\n// $runIndex counts the checks so far. A failed or endless export stops the run here;\n// it stays open and the next hourly run starts again from the same point.\nconst status = readBulkStatus($input.first().json, $runIndex, 'Orders export');\nif (status.state === 'failed') throw new Error(status.error);\nconst id = $('Orders export started').first().json.id;\nreturn [{ json: { ...status, body: graphqlBody(BULK_STATUS_QUERY, { id }) } }];"
+      }
+    },
+    {
+      "id": "ae623bbb-22ba-544a-a093-db9417627d58",
+      "name": "Orders still running?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3120,
+        540
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "4b6668a4-0a6a-539c-af3d-c0c2bd936698",
+              "leftValue": "={{ $json.state === 'wait' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "7bc88298-f1f8-50da-aaac-cf8adf29fc86",
+      "name": "Orders to download?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3360,
+        540
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "a84dcc4c-943c-5ed1-affd-8741777333ec",
+              "leftValue": "={{ Boolean($json.url) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "652911d9-c0d3-56fa-af2d-020e76c3363d",
+      "name": "Download orders",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3600,
+        540
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.url }}",
+        "options": {
+          "timeout": 300000,
+          "response": {
+            "response": {
+              "responseFormat": "text",
+              "outputPropertyName": "data"
+            }
+          }
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "01273a82-acd3-5515-abeb-b63bb6615fff",
+      "name": "Read orders",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3840,
+        540
+      ],
+      "parameters": {
+        "jsCode": "// Shopify sync: the GraphQL the workflow sends and the code that turns Shopify's\n// answers into rows for shelf.sync_catalog() and shelf.sync_orders().\n//\n// The catalog and the orders come from bulk operations (one JSONL file each, no\n// query cost limit, any store size). Child rows in the file point at their parent\n// with __parentId. Refund lines can't be in an order export (Shopify doesn't allow\n// a connection inside a list), so they are read afterwards, a few refunds at a time.\n//\n// Money is the shop's currency (shopMoney). Every amount is summed in cents.\n\nconst SHOPIFY_API_VERSION = '2026-10';\nconst BULK_MAX_CHECKS = 60;       // checks 20 seconds apart: about 20 minutes per export\nconst REFUNDS_PER_REQUEST = 4;    // keeps each refund request under Shopify's 1,000-point query limit\nconst ORDERS_PER_BATCH = 200;     // orders per call to sync_orders\n\nconst SHOP_QUERY = '{ shop { name ianaTimezone currencyCode } }';\n\nconst BULK_RUN_MUTATION = `mutation run($query: String!) {\n  bulkOperationRunQuery(query: $query) { bulkOperation { id status } userErrors { field message } }\n}`;\n\nconst BULK_STATUS_QUERY = `query status($id: ID!) {\n  bulkOperation(id: $id) { id status errorCode objectCount url partialDataUrl }\n}`;\n\nconst CATALOG_EXPORT = `{\n  products {\n    edges { node {\n      id title productType status createdAt\n      variants { edges { node {\n        id sku title price createdAt inventoryQuantity\n        inventoryItem { tracked unitCost { amount } }\n      } } }\n    } }\n  }\n}`;\n\nconst REFUNDS_QUERY = `query refunds($ids: [ID!]!) {\n  nodes(ids: $ids) {\n    ... on Refund {\n      id createdAt\n      order { id }\n      refundLineItems(first: 50) {\n        pageInfo { hasNextPage }\n        nodes { id quantity lineItem { id } subtotalSet { shopMoney { amount } } }\n      }\n    }\n  }\n}`;\n\n/** Orders changed since `since` (ISO time), or every order the app may read when since is empty. */\nfunction ordersExport(since) {\n  const filter = since ? `(query: \"updated_at:>='${new Date(since).toISOString()}'\")` : '';\n  return `{\n  orders${filter} {\n    edges { node {\n      id name createdAt processedAt cancelledAt test displayFinancialStatus discountCodes\n      customer { id createdAt }\n      totalShippingPriceSet { shopMoney { amount } }\n      totalTaxSet { shopMoney { amount } }\n      totalPriceSet { shopMoney { amount } }\n      refunds { id createdAt }\n      lineItems { edges { node {\n        id sku quantity isGiftCard\n        variant { id product { id } }\n        originalUnitPriceSet { shopMoney { amount } }\n        discountAllocations { allocatedAmountSet { shopMoney { amount } } }\n      } } }\n    } }\n  }\n}`;\n}\n\nconst graphqlBody = (query, variables) => (variables ? { query, variables } : { query });\n\n/** 'gid://shopify/Order/5523' -> 5523 */\nfunction gidNum(gid) {\n  const n = Number(String(gid ?? '').split('/').pop());\n  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`Unexpected Shopify ID: ${gid}`);\n  return n;\n}\n\nconst cents = (x) => Math.round(Number(x ?? 0) * 100);\nconst fromCents = (c) => c / 100;\nconst shopCents = (set) => cents(set?.shopMoney?.amount);\n\n/** The data of a GraphQL reply, or an error naming what Shopify said. */\nfunction readGraphql(reply, what = 'Shopify') {\n  if (!reply || typeof reply !== 'object') throw new Error(`${what}: empty reply`);\n  if (Array.isArray(reply.errors) && reply.errors.length) {\n    throw new Error(`${what}: ${reply.errors.map((e) => e.message).join('; ')}`.slice(0, 400));\n  }\n  if (typeof reply.errors === 'string') throw new Error(`${what}: ${reply.errors}`.slice(0, 400));\n  if (!reply.data) throw new Error(`${what}: no data in the reply`);\n  return reply.data;\n}\n\nfunction readShop(reply) {\n  const shop = readGraphql(reply, 'Shop details').shop;\n  return { name: shop.name, timezone: shop.ianaTimezone, currency: shop.currencyCode };\n}\n\nfunction readBulkStart(reply, what) {\n  const r = readGraphql(reply, what).bulkOperationRunQuery;\n  if (r.userErrors?.length) throw new Error(`${what}: ${r.userErrors.map((e) => e.message).join('; ')}`);\n  return { id: r.bulkOperation.id, status: r.bulkOperation.status };\n}\n\n/**\n * Where an export stands after a check. state: 'done' (url may be null: nothing to\n * export), 'wait' (check again), or 'failed' (with the reason).\n */\nfunction readBulkStatus(reply, check, what, maxChecks = BULK_MAX_CHECKS) {\n  const op = readGraphql(reply, what).bulkOperation;\n  if (!op) return { state: 'failed', error: `${what}: Shopify doesn't know this export` };\n  if (op.status === 'COMPLETED') return { state: 'done', url: op.url || null, objects: Number(op.objectCount || 0) };\n  if (['CREATED', 'RUNNING'].includes(op.status)) {\n    if (check + 1 >= maxChecks) return { state: 'failed', error: `${what}: still running after ${maxChecks} checks` };\n    return { state: 'wait', status: op.status, objects: Number(op.objectCount || 0) };\n  }\n  return { state: 'failed', error: `${what}: ${op.status.toLowerCase()}${op.errorCode ? ` (${op.errorCode})` : ''}` };\n}\n\n/** JSONL from a bulk export: one object per line. */\nfunction parseJsonl(text) {\n  return String(text ?? '')\n    .split('\\n')\n    .filter((line) => line.trim())\n    .map((line) => JSON.parse(line));\n}\n\nconst typeOf = (gid) => String(gid).split('/')[3];\n\n/** Rows for sync_catalog. SKUs are made unique: blank ones get one from the variant ID. */\nfunction catalogRows(text) {\n  const products = [];\n  const variants = [];\n  const seen = new Set();\n  for (const row of parseJsonl(text)) {\n    const kind = typeOf(row.id);\n    if (kind === 'Product') {\n      products.push({\n        id: gidNum(row.id),\n        title: row.title,\n        product_type: row.productType || '',\n        is_bundle: /bundle/i.test(row.productType || ''),\n        status: String(row.status || 'ACTIVE').toLowerCase(),\n        created_at: row.createdAt,\n      });\n    } else if (kind === 'ProductVariant') {\n      const id = gidNum(row.id);\n      let sku = String(row.sku || '').trim() || `variant-${id}`;\n      if (seen.has(sku)) sku = `${sku}#${id}`;\n      seen.add(sku);\n      const cost = row.inventoryItem?.unitCost?.amount;\n      variants.push({\n        id,\n        product_id: gidNum(row.__parentId),\n        sku,\n        title: row.title || 'Default Title',\n        price: fromCents(cents(row.price)),\n        cost: cost === undefined || cost === null ? null : fromCents(cents(cost)),\n        created_at: row.createdAt,\n        available: row.inventoryItem?.tracked === false || row.inventoryQuantity === null || row.inventoryQuantity === undefined\n          ? null\n          : Number(row.inventoryQuantity),\n      });\n    }\n  }\n  return { products, variants };\n}\n\n/**\n * Orders from the export, as sync_orders wants them (refunds still to come).\n * Test orders are left out, as Shopify's reports do.\n */\nfunction readOrders(text) {\n  const orders = new Map();\n  const refundIds = [];\n  let testOrders = 0;\n  const rows = parseJsonl(text);\n  for (const row of rows) {\n    if (row.__parentId || typeOf(row.id) !== 'Order') continue;\n    if (row.test) {\n      testOrders += 1;\n      continue;\n    }\n    const digits = String(row.name || '').replace(/\\D/g, '');\n    orders.set(row.id, {\n      id: gidNum(row.id),\n      order_number: digits ? Number(digits.slice(-9)) : 0,\n      // processedAt is the order's real date (imported orders get createdAt = import time); Shopify's reports use it.\n      created_at: row.processedAt || row.createdAt,\n      currency: null, // set below from the store\n      subtotal_cents: 0,\n      discount_cents: 0,\n      total_shipping: fromCents(shopCents(row.totalShippingPriceSet)),\n      total_tax: fromCents(shopCents(row.totalTaxSet)),\n      total_price: fromCents(shopCents(row.totalPriceSet)),\n      discount_code: (row.discountCodes || [])[0] || null,\n      financial_status: String(row.displayFinancialStatus || 'PAID').toLowerCase(),\n      cancelled_at: row.cancelledAt || null,\n      customer: row.customer ? { id: gidNum(row.customer.id), created_at: row.customer.createdAt } : null,\n      lines: [],\n      refunds: [],\n    });\n    for (const r of row.refunds || []) refundIds.push(r.id);\n  }\n  for (const row of rows) {\n    if (!row.__parentId || typeOf(row.id) !== 'LineItem') continue;\n    const order = orders.get(row.__parentId);\n    // Gift cards are money held for later, not sales (Shopify leaves them out of its reports too).\n    if (!order || !(Number(row.quantity) > 0) || row.isGiftCard) continue;\n    const unit = shopCents(row.originalUnitPriceSet);\n    const discount = (row.discountAllocations || []).reduce((s, a) => s + shopCents(a.allocatedAmountSet), 0);\n    order.subtotal_cents += unit * Number(row.quantity);\n    order.discount_cents += discount;\n    order.lines.push({\n      id: gidNum(row.id),\n      product_id: row.variant?.product?.id ? gidNum(row.variant.product.id) : null,\n      variant_id: row.variant?.id ? gidNum(row.variant.id) : null,\n      sku: String(row.sku || '').trim(),\n      quantity: Number(row.quantity),\n      unit_price: fromCents(unit),\n      discount_amount: fromCents(discount),\n    });\n  }\n  const list = [...orders.values()].map(({ subtotal_cents: s, discount_cents: d, ...o }) => ({\n    ...o, subtotal_price: fromCents(s), total_discounts: fromCents(d),\n  }));\n  return { orders: list, refundIds, testOrders };\n}\n\n/** Refund IDs to read, a few per request. */\nfunction refundRequests(refundIds, size = REFUNDS_PER_REQUEST) {\n  const out = [];\n  for (let i = 0; i < refundIds.length; i += size) {\n    out.push({ body: graphqlBody(REFUNDS_QUERY, { ids: refundIds.slice(i, i + size) }) });\n  }\n  return out;\n}\n\n/** Refund lines by order ID, from the replies to refundRequests(). */\nfunction readRefunds(replies) {\n  const byOrder = new Map();\n  for (const reply of replies) {\n    for (const refund of readGraphql(reply, 'Refunds').nodes || []) {\n      if (!refund) continue;\n      if (refund.refundLineItems?.pageInfo?.hasNextPage) {\n        throw new Error(`Refund ${refund.id} has more than 50 lines; the sync doesn't read those yet.`);\n      }\n      const orderId = gidNum(refund.order.id);\n      if (!byOrder.has(orderId)) byOrder.set(orderId, []);\n      for (const line of refund.refundLineItems?.nodes || []) {\n        if (!(Number(line.quantity) > 0)) continue;\n        byOrder.get(orderId).push({\n          id: gidNum(line.id),\n          order_line_id: gidNum(line.lineItem.id),\n          created_at: refund.createdAt,\n          quantity: Number(line.quantity),\n          amount: fromCents(shopCents(line.subtotalSet)),\n        });\n      }\n    }\n  }\n  return byOrder;\n}\n\n/** Orders with their refunds and the store currency, in batches for sync_orders. */\nfunction orderBatches(orders, refundsByOrder, currency, size = ORDERS_PER_BATCH) {\n  const full = orders.map((o) => ({ ...o, currency, refunds: refundsByOrder.get(o.id) || [] }));\n  const out = [];\n  for (let i = 0; i < full.length; i += size) out.push(full.slice(i, i + size));\n  return out;\n}\n\n/** One line for the run record and the Run now reply. */\nfunction syncSummary(detail) {\n  const n = (x) => Number(x || 0).toLocaleString('en-US');\n  const parts = [\n    `${n(detail.orders)} orders`,\n    `${n(detail.lines)} lines`,\n    `${n(detail.refund_lines)} refund lines`,\n    `${n(detail.variants)} variants`,\n  ];\n  if (detail.test_orders) parts.push(`${n(detail.test_orders)} test orders skipped`);\n  if (detail.removed_product_lines) parts.push(`${n(detail.removed_product_lines)} lines of removed products`);\n  return parts.join(', ');\n}\n\nif (typeof module !== 'undefined' && module.exports) {\n  module.exports = {\n    SHOPIFY_API_VERSION, BULK_MAX_CHECKS, REFUNDS_PER_REQUEST, ORDERS_PER_BATCH,\n    SHOP_QUERY, BULK_RUN_MUTATION, BULK_STATUS_QUERY, CATALOG_EXPORT, REFUNDS_QUERY,\n    ordersExport, graphqlBody, gidNum, readGraphql, readShop, readBulkStart, readBulkStatus, parseJsonl,\n    catalogRows, readOrders, refundRequests, readRefunds, orderBatches, syncSummary,\n  };\n}\n\n// Refunds aren't in the export: list the ones to read, a few per request.\nconst { refundIds } = readOrders($input.first().json.data);\nconst requests = refundRequests(refundIds);\nif (!requests.length) return [{ json: { has_refunds: false } }];\nreturn requests.map((r) => ({ json: { has_refunds: true, ...r } }));"
+      }
+    },
+    {
+      "id": "6d553715-c4f1-58d2-adad-ce5aacbf76c5",
+      "name": "Refunds to read?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        4080,
+        540
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "0878d1e2-89fe-57b3-a613-bccedffde048",
+              "leftValue": "={{ $json.has_refunds }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "32cc8ce2-59fd-558b-a987-379369030760",
+      "name": "Read refunds",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4320,
+        420
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://' + $('Config').first().json.shop + '/admin/api/' + $('Config').first().json.api_version + '/graphql.json' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Shopify-Access-Token",
+              "value": "={{ $('Get token').first().json.access_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 60000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 500
+            }
+          }
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "518c51ad-13dc-5e61-a10e-a2d693dc575f",
+      "name": "Build order batches",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4560,
+        540
+      ],
+      "parameters": {
+        "jsCode": "// Shopify sync: the GraphQL the workflow sends and the code that turns Shopify's\n// answers into rows for shelf.sync_catalog() and shelf.sync_orders().\n//\n// The catalog and the orders come from bulk operations (one JSONL file each, no\n// query cost limit, any store size). Child rows in the file point at their parent\n// with __parentId. Refund lines can't be in an order export (Shopify doesn't allow\n// a connection inside a list), so they are read afterwards, a few refunds at a time.\n//\n// Money is the shop's currency (shopMoney). Every amount is summed in cents.\n\nconst SHOPIFY_API_VERSION = '2026-10';\nconst BULK_MAX_CHECKS = 60;       // checks 20 seconds apart: about 20 minutes per export\nconst REFUNDS_PER_REQUEST = 4;    // keeps each refund request under Shopify's 1,000-point query limit\nconst ORDERS_PER_BATCH = 200;     // orders per call to sync_orders\n\nconst SHOP_QUERY = '{ shop { name ianaTimezone currencyCode } }';\n\nconst BULK_RUN_MUTATION = `mutation run($query: String!) {\n  bulkOperationRunQuery(query: $query) { bulkOperation { id status } userErrors { field message } }\n}`;\n\nconst BULK_STATUS_QUERY = `query status($id: ID!) {\n  bulkOperation(id: $id) { id status errorCode objectCount url partialDataUrl }\n}`;\n\nconst CATALOG_EXPORT = `{\n  products {\n    edges { node {\n      id title productType status createdAt\n      variants { edges { node {\n        id sku title price createdAt inventoryQuantity\n        inventoryItem { tracked unitCost { amount } }\n      } } }\n    } }\n  }\n}`;\n\nconst REFUNDS_QUERY = `query refunds($ids: [ID!]!) {\n  nodes(ids: $ids) {\n    ... on Refund {\n      id createdAt\n      order { id }\n      refundLineItems(first: 50) {\n        pageInfo { hasNextPage }\n        nodes { id quantity lineItem { id } subtotalSet { shopMoney { amount } } }\n      }\n    }\n  }\n}`;\n\n/** Orders changed since `since` (ISO time), or every order the app may read when since is empty. */\nfunction ordersExport(since) {\n  const filter = since ? `(query: \"updated_at:>='${new Date(since).toISOString()}'\")` : '';\n  return `{\n  orders${filter} {\n    edges { node {\n      id name createdAt processedAt cancelledAt test displayFinancialStatus discountCodes\n      customer { id createdAt }\n      totalShippingPriceSet { shopMoney { amount } }\n      totalTaxSet { shopMoney { amount } }\n      totalPriceSet { shopMoney { amount } }\n      refunds { id createdAt }\n      lineItems { edges { node {\n        id sku quantity isGiftCard\n        variant { id product { id } }\n        originalUnitPriceSet { shopMoney { amount } }\n        discountAllocations { allocatedAmountSet { shopMoney { amount } } }\n      } } }\n    } }\n  }\n}`;\n}\n\nconst graphqlBody = (query, variables) => (variables ? { query, variables } : { query });\n\n/** 'gid://shopify/Order/5523' -> 5523 */\nfunction gidNum(gid) {\n  const n = Number(String(gid ?? '').split('/').pop());\n  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`Unexpected Shopify ID: ${gid}`);\n  return n;\n}\n\nconst cents = (x) => Math.round(Number(x ?? 0) * 100);\nconst fromCents = (c) => c / 100;\nconst shopCents = (set) => cents(set?.shopMoney?.amount);\n\n/** The data of a GraphQL reply, or an error naming what Shopify said. */\nfunction readGraphql(reply, what = 'Shopify') {\n  if (!reply || typeof reply !== 'object') throw new Error(`${what}: empty reply`);\n  if (Array.isArray(reply.errors) && reply.errors.length) {\n    throw new Error(`${what}: ${reply.errors.map((e) => e.message).join('; ')}`.slice(0, 400));\n  }\n  if (typeof reply.errors === 'string') throw new Error(`${what}: ${reply.errors}`.slice(0, 400));\n  if (!reply.data) throw new Error(`${what}: no data in the reply`);\n  return reply.data;\n}\n\nfunction readShop(reply) {\n  const shop = readGraphql(reply, 'Shop details').shop;\n  return { name: shop.name, timezone: shop.ianaTimezone, currency: shop.currencyCode };\n}\n\nfunction readBulkStart(reply, what) {\n  const r = readGraphql(reply, what).bulkOperationRunQuery;\n  if (r.userErrors?.length) throw new Error(`${what}: ${r.userErrors.map((e) => e.message).join('; ')}`);\n  return { id: r.bulkOperation.id, status: r.bulkOperation.status };\n}\n\n/**\n * Where an export stands after a check. state: 'done' (url may be null: nothing to\n * export), 'wait' (check again), or 'failed' (with the reason).\n */\nfunction readBulkStatus(reply, check, what, maxChecks = BULK_MAX_CHECKS) {\n  const op = readGraphql(reply, what).bulkOperation;\n  if (!op) return { state: 'failed', error: `${what}: Shopify doesn't know this export` };\n  if (op.status === 'COMPLETED') return { state: 'done', url: op.url || null, objects: Number(op.objectCount || 0) };\n  if (['CREATED', 'RUNNING'].includes(op.status)) {\n    if (check + 1 >= maxChecks) return { state: 'failed', error: `${what}: still running after ${maxChecks} checks` };\n    return { state: 'wait', status: op.status, objects: Number(op.objectCount || 0) };\n  }\n  return { state: 'failed', error: `${what}: ${op.status.toLowerCase()}${op.errorCode ? ` (${op.errorCode})` : ''}` };\n}\n\n/** JSONL from a bulk export: one object per line. */\nfunction parseJsonl(text) {\n  return String(text ?? '')\n    .split('\\n')\n    .filter((line) => line.trim())\n    .map((line) => JSON.parse(line));\n}\n\nconst typeOf = (gid) => String(gid).split('/')[3];\n\n/** Rows for sync_catalog. SKUs are made unique: blank ones get one from the variant ID. */\nfunction catalogRows(text) {\n  const products = [];\n  const variants = [];\n  const seen = new Set();\n  for (const row of parseJsonl(text)) {\n    const kind = typeOf(row.id);\n    if (kind === 'Product') {\n      products.push({\n        id: gidNum(row.id),\n        title: row.title,\n        product_type: row.productType || '',\n        is_bundle: /bundle/i.test(row.productType || ''),\n        status: String(row.status || 'ACTIVE').toLowerCase(),\n        created_at: row.createdAt,\n      });\n    } else if (kind === 'ProductVariant') {\n      const id = gidNum(row.id);\n      let sku = String(row.sku || '').trim() || `variant-${id}`;\n      if (seen.has(sku)) sku = `${sku}#${id}`;\n      seen.add(sku);\n      const cost = row.inventoryItem?.unitCost?.amount;\n      variants.push({\n        id,\n        product_id: gidNum(row.__parentId),\n        sku,\n        title: row.title || 'Default Title',\n        price: fromCents(cents(row.price)),\n        cost: cost === undefined || cost === null ? null : fromCents(cents(cost)),\n        created_at: row.createdAt,\n        available: row.inventoryItem?.tracked === false || row.inventoryQuantity === null || row.inventoryQuantity === undefined\n          ? null\n          : Number(row.inventoryQuantity),\n      });\n    }\n  }\n  return { products, variants };\n}\n\n/**\n * Orders from the export, as sync_orders wants them (refunds still to come).\n * Test orders are left out, as Shopify's reports do.\n */\nfunction readOrders(text) {\n  const orders = new Map();\n  const refundIds = [];\n  let testOrders = 0;\n  const rows = parseJsonl(text);\n  for (const row of rows) {\n    if (row.__parentId || typeOf(row.id) !== 'Order') continue;\n    if (row.test) {\n      testOrders += 1;\n      continue;\n    }\n    const digits = String(row.name || '').replace(/\\D/g, '');\n    orders.set(row.id, {\n      id: gidNum(row.id),\n      order_number: digits ? Number(digits.slice(-9)) : 0,\n      // processedAt is the order's real date (imported orders get createdAt = import time); Shopify's reports use it.\n      created_at: row.processedAt || row.createdAt,\n      currency: null, // set below from the store\n      subtotal_cents: 0,\n      discount_cents: 0,\n      total_shipping: fromCents(shopCents(row.totalShippingPriceSet)),\n      total_tax: fromCents(shopCents(row.totalTaxSet)),\n      total_price: fromCents(shopCents(row.totalPriceSet)),\n      discount_code: (row.discountCodes || [])[0] || null,\n      financial_status: String(row.displayFinancialStatus || 'PAID').toLowerCase(),\n      cancelled_at: row.cancelledAt || null,\n      customer: row.customer ? { id: gidNum(row.customer.id), created_at: row.customer.createdAt } : null,\n      lines: [],\n      refunds: [],\n    });\n    for (const r of row.refunds || []) refundIds.push(r.id);\n  }\n  for (const row of rows) {\n    if (!row.__parentId || typeOf(row.id) !== 'LineItem') continue;\n    const order = orders.get(row.__parentId);\n    // Gift cards are money held for later, not sales (Shopify leaves them out of its reports too).\n    if (!order || !(Number(row.quantity) > 0) || row.isGiftCard) continue;\n    const unit = shopCents(row.originalUnitPriceSet);\n    const discount = (row.discountAllocations || []).reduce((s, a) => s + shopCents(a.allocatedAmountSet), 0);\n    order.subtotal_cents += unit * Number(row.quantity);\n    order.discount_cents += discount;\n    order.lines.push({\n      id: gidNum(row.id),\n      product_id: row.variant?.product?.id ? gidNum(row.variant.product.id) : null,\n      variant_id: row.variant?.id ? gidNum(row.variant.id) : null,\n      sku: String(row.sku || '').trim(),\n      quantity: Number(row.quantity),\n      unit_price: fromCents(unit),\n      discount_amount: fromCents(discount),\n    });\n  }\n  const list = [...orders.values()].map(({ subtotal_cents: s, discount_cents: d, ...o }) => ({\n    ...o, subtotal_price: fromCents(s), total_discounts: fromCents(d),\n  }));\n  return { orders: list, refundIds, testOrders };\n}\n\n/** Refund IDs to read, a few per request. */\nfunction refundRequests(refundIds, size = REFUNDS_PER_REQUEST) {\n  const out = [];\n  for (let i = 0; i < refundIds.length; i += size) {\n    out.push({ body: graphqlBody(REFUNDS_QUERY, { ids: refundIds.slice(i, i + size) }) });\n  }\n  return out;\n}\n\n/** Refund lines by order ID, from the replies to refundRequests(). */\nfunction readRefunds(replies) {\n  const byOrder = new Map();\n  for (const reply of replies) {\n    for (const refund of readGraphql(reply, 'Refunds').nodes || []) {\n      if (!refund) continue;\n      if (refund.refundLineItems?.pageInfo?.hasNextPage) {\n        throw new Error(`Refund ${refund.id} has more than 50 lines; the sync doesn't read those yet.`);\n      }\n      const orderId = gidNum(refund.order.id);\n      if (!byOrder.has(orderId)) byOrder.set(orderId, []);\n      for (const line of refund.refundLineItems?.nodes || []) {\n        if (!(Number(line.quantity) > 0)) continue;\n        byOrder.get(orderId).push({\n          id: gidNum(line.id),\n          order_line_id: gidNum(line.lineItem.id),\n          created_at: refund.createdAt,\n          quantity: Number(line.quantity),\n          amount: fromCents(shopCents(line.subtotalSet)),\n        });\n      }\n    }\n  }\n  return byOrder;\n}\n\n/** Orders with their refunds and the store currency, in batches for sync_orders. */\nfunction orderBatches(orders, refundsByOrder, currency, size = ORDERS_PER_BATCH) {\n  const full = orders.map((o) => ({ ...o, currency, refunds: refundsByOrder.get(o.id) || [] }));\n  const out = [];\n  for (let i = 0; i < full.length; i += size) out.push(full.slice(i, i + size));\n  return out;\n}\n\n/** One line for the run record and the Run now reply. */\nfunction syncSummary(detail) {\n  const n = (x) => Number(x || 0).toLocaleString('en-US');\n  const parts = [\n    `${n(detail.orders)} orders`,\n    `${n(detail.lines)} lines`,\n    `${n(detail.refund_lines)} refund lines`,\n    `${n(detail.variants)} variants`,\n  ];\n  if (detail.test_orders) parts.push(`${n(detail.test_orders)} test orders skipped`);\n  if (detail.removed_product_lines) parts.push(`${n(detail.removed_product_lines)} lines of removed products`);\n  return parts.join(', ');\n}\n\nif (typeof module !== 'undefined' && module.exports) {\n  module.exports = {\n    SHOPIFY_API_VERSION, BULK_MAX_CHECKS, REFUNDS_PER_REQUEST, ORDERS_PER_BATCH,\n    SHOP_QUERY, BULK_RUN_MUTATION, BULK_STATUS_QUERY, CATALOG_EXPORT, REFUNDS_QUERY,\n    ordersExport, graphqlBody, gidNum, readGraphql, readShop, readBulkStart, readBulkStatus, parseJsonl,\n    catalogRows, readOrders, refundRequests, readRefunds, orderBatches, syncSummary,\n  };\n}\n\n// Orders with their refunds, in batches for sync_orders.\nconst begin = $('Start sync').first().json;\nconst { orders, testOrders } = readOrders($('Download orders').first().json.data);\nconst replies = $('Read refunds').isExecuted ? $('Read refunds').all().map((i) => i.json) : [];\nconst shop = $('Shop details').first().json.shop;\nconst batches = orderBatches(orders, readRefunds(replies), shop.currency);\nif (!batches.length) return [{ json: { empty: true, test_orders: testOrders } }];\nreturn batches.map((b) => ({ json: { test_orders: testOrders, body: { p_run_id: begin.run_id, p_orders: b } } }));"
+      }
+    },
+    {
+      "id": "2bb59dbc-d90d-5788-a1da-025e3fc86d92",
+      "name": "Orders to save?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        4800,
+        540
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "9185f61e-5371-5638-a148-0ae045b569c2",
+              "leftValue": "={{ !$json.empty }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "dc50a30d-dd26-5a30-adc4-d6fcf3bb519b",
+      "name": "Save orders",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        5040,
+        420
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').first().json.supabase_url }}/rest/v1/rpc/sync_orders",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "supabaseApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Profile",
+              "value": "={{ $('Config').first().json.schema }}"
+            },
+            {
+              "name": "Accept-Profile",
+              "value": "={{ $('Config').first().json.schema }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "179af7d9-e06c-5ff9-a9db-29f2d8151f51",
+      "name": "Sum up",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5280,
+        540
+      ],
+      "parameters": {
+        "jsCode": "// Shopify sync: the GraphQL the workflow sends and the code that turns Shopify's\n// answers into rows for shelf.sync_catalog() and shelf.sync_orders().\n//\n// The catalog and the orders come from bulk operations (one JSONL file each, no\n// query cost limit, any store size). Child rows in the file point at their parent\n// with __parentId. Refund lines can't be in an order export (Shopify doesn't allow\n// a connection inside a list), so they are read afterwards, a few refunds at a time.\n//\n// Money is the shop's currency (shopMoney). Every amount is summed in cents.\n\nconst SHOPIFY_API_VERSION = '2026-10';\nconst BULK_MAX_CHECKS = 60;       // checks 20 seconds apart: about 20 minutes per export\nconst REFUNDS_PER_REQUEST = 4;    // keeps each refund request under Shopify's 1,000-point query limit\nconst ORDERS_PER_BATCH = 200;     // orders per call to sync_orders\n\nconst SHOP_QUERY = '{ shop { name ianaTimezone currencyCode } }';\n\nconst BULK_RUN_MUTATION = `mutation run($query: String!) {\n  bulkOperationRunQuery(query: $query) { bulkOperation { id status } userErrors { field message } }\n}`;\n\nconst BULK_STATUS_QUERY = `query status($id: ID!) {\n  bulkOperation(id: $id) { id status errorCode objectCount url partialDataUrl }\n}`;\n\nconst CATALOG_EXPORT = `{\n  products {\n    edges { node {\n      id title productType status createdAt\n      variants { edges { node {\n        id sku title price createdAt inventoryQuantity\n        inventoryItem { tracked unitCost { amount } }\n      } } }\n    } }\n  }\n}`;\n\nconst REFUNDS_QUERY = `query refunds($ids: [ID!]!) {\n  nodes(ids: $ids) {\n    ... on Refund {\n      id createdAt\n      order { id }\n      refundLineItems(first: 50) {\n        pageInfo { hasNextPage }\n        nodes { id quantity lineItem { id } subtotalSet { shopMoney { amount } } }\n      }\n    }\n  }\n}`;\n\n/** Orders changed since `since` (ISO time), or every order the app may read when since is empty. */\nfunction ordersExport(since) {\n  const filter = since ? `(query: \"updated_at:>='${new Date(since).toISOString()}'\")` : '';\n  return `{\n  orders${filter} {\n    edges { node {\n      id name createdAt processedAt cancelledAt test displayFinancialStatus discountCodes\n      customer { id createdAt }\n      totalShippingPriceSet { shopMoney { amount } }\n      totalTaxSet { shopMoney { amount } }\n      totalPriceSet { shopMoney { amount } }\n      refunds { id createdAt }\n      lineItems { edges { node {\n        id sku quantity isGiftCard\n        variant { id product { id } }\n        originalUnitPriceSet { shopMoney { amount } }\n        discountAllocations { allocatedAmountSet { shopMoney { amount } } }\n      } } }\n    } }\n  }\n}`;\n}\n\nconst graphqlBody = (query, variables) => (variables ? { query, variables } : { query });\n\n/** 'gid://shopify/Order/5523' -> 5523 */\nfunction gidNum(gid) {\n  const n = Number(String(gid ?? '').split('/').pop());\n  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`Unexpected Shopify ID: ${gid}`);\n  return n;\n}\n\nconst cents = (x) => Math.round(Number(x ?? 0) * 100);\nconst fromCents = (c) => c / 100;\nconst shopCents = (set) => cents(set?.shopMoney?.amount);\n\n/** The data of a GraphQL reply, or an error naming what Shopify said. */\nfunction readGraphql(reply, what = 'Shopify') {\n  if (!reply || typeof reply !== 'object') throw new Error(`${what}: empty reply`);\n  if (Array.isArray(reply.errors) && reply.errors.length) {\n    throw new Error(`${what}: ${reply.errors.map((e) => e.message).join('; ')}`.slice(0, 400));\n  }\n  if (typeof reply.errors === 'string') throw new Error(`${what}: ${reply.errors}`.slice(0, 400));\n  if (!reply.data) throw new Error(`${what}: no data in the reply`);\n  return reply.data;\n}\n\nfunction readShop(reply) {\n  const shop = readGraphql(reply, 'Shop details').shop;\n  return { name: shop.name, timezone: shop.ianaTimezone, currency: shop.currencyCode };\n}\n\nfunction readBulkStart(reply, what) {\n  const r = readGraphql(reply, what).bulkOperationRunQuery;\n  if (r.userErrors?.length) throw new Error(`${what}: ${r.userErrors.map((e) => e.message).join('; ')}`);\n  return { id: r.bulkOperation.id, status: r.bulkOperation.status };\n}\n\n/**\n * Where an export stands after a check. state: 'done' (url may be null: nothing to\n * export), 'wait' (check again), or 'failed' (with the reason).\n */\nfunction readBulkStatus(reply, check, what, maxChecks = BULK_MAX_CHECKS) {\n  const op = readGraphql(reply, what).bulkOperation;\n  if (!op) return { state: 'failed', error: `${what}: Shopify doesn't know this export` };\n  if (op.status === 'COMPLETED') return { state: 'done', url: op.url || null, objects: Number(op.objectCount || 0) };\n  if (['CREATED', 'RUNNING'].includes(op.status)) {\n    if (check + 1 >= maxChecks) return { state: 'failed', error: `${what}: still running after ${maxChecks} checks` };\n    return { state: 'wait', status: op.status, objects: Number(op.objectCount || 0) };\n  }\n  return { state: 'failed', error: `${what}: ${op.status.toLowerCase()}${op.errorCode ? ` (${op.errorCode})` : ''}` };\n}\n\n/** JSONL from a bulk export: one object per line. */\nfunction parseJsonl(text) {\n  return String(text ?? '')\n    .split('\\n')\n    .filter((line) => line.trim())\n    .map((line) => JSON.parse(line));\n}\n\nconst typeOf = (gid) => String(gid).split('/')[3];\n\n/** Rows for sync_catalog. SKUs are made unique: blank ones get one from the variant ID. */\nfunction catalogRows(text) {\n  const products = [];\n  const variants = [];\n  const seen = new Set();\n  for (const row of parseJsonl(text)) {\n    const kind = typeOf(row.id);\n    if (kind === 'Product') {\n      products.push({\n        id: gidNum(row.id),\n        title: row.title,\n        product_type: row.productType || '',\n        is_bundle: /bundle/i.test(row.productType || ''),\n        status: String(row.status || 'ACTIVE').toLowerCase(),\n        created_at: row.createdAt,\n      });\n    } else if (kind === 'ProductVariant') {\n      const id = gidNum(row.id);\n      let sku = String(row.sku || '').trim() || `variant-${id}`;\n      if (seen.has(sku)) sku = `${sku}#${id}`;\n      seen.add(sku);\n      const cost = row.inventoryItem?.unitCost?.amount;\n      variants.push({\n        id,\n        product_id: gidNum(row.__parentId),\n        sku,\n        title: row.title || 'Default Title',\n        price: fromCents(cents(row.price)),\n        cost: cost === undefined || cost === null ? null : fromCents(cents(cost)),\n        created_at: row.createdAt,\n        available: row.inventoryItem?.tracked === false || row.inventoryQuantity === null || row.inventoryQuantity === undefined\n          ? null\n          : Number(row.inventoryQuantity),\n      });\n    }\n  }\n  return { products, variants };\n}\n\n/**\n * Orders from the export, as sync_orders wants them (refunds still to come).\n * Test orders are left out, as Shopify's reports do.\n */\nfunction readOrders(text) {\n  const orders = new Map();\n  const refundIds = [];\n  let testOrders = 0;\n  const rows = parseJsonl(text);\n  for (const row of rows) {\n    if (row.__parentId || typeOf(row.id) !== 'Order') continue;\n    if (row.test) {\n      testOrders += 1;\n      continue;\n    }\n    const digits = String(row.name || '').replace(/\\D/g, '');\n    orders.set(row.id, {\n      id: gidNum(row.id),\n      order_number: digits ? Number(digits.slice(-9)) : 0,\n      // processedAt is the order's real date (imported orders get createdAt = import time); Shopify's reports use it.\n      created_at: row.processedAt || row.createdAt,\n      currency: null, // set below from the store\n      subtotal_cents: 0,\n      discount_cents: 0,\n      total_shipping: fromCents(shopCents(row.totalShippingPriceSet)),\n      total_tax: fromCents(shopCents(row.totalTaxSet)),\n      total_price: fromCents(shopCents(row.totalPriceSet)),\n      discount_code: (row.discountCodes || [])[0] || null,\n      financial_status: String(row.displayFinancialStatus || 'PAID').toLowerCase(),\n      cancelled_at: row.cancelledAt || null,\n      customer: row.customer ? { id: gidNum(row.customer.id), created_at: row.customer.createdAt } : null,\n      lines: [],\n      refunds: [],\n    });\n    for (const r of row.refunds || []) refundIds.push(r.id);\n  }\n  for (const row of rows) {\n    if (!row.__parentId || typeOf(row.id) !== 'LineItem') continue;\n    const order = orders.get(row.__parentId);\n    // Gift cards are money held for later, not sales (Shopify leaves them out of its reports too).\n    if (!order || !(Number(row.quantity) > 0) || row.isGiftCard) continue;\n    const unit = shopCents(row.originalUnitPriceSet);\n    const discount = (row.discountAllocations || []).reduce((s, a) => s + shopCents(a.allocatedAmountSet), 0);\n    order.subtotal_cents += unit * Number(row.quantity);\n    order.discount_cents += discount;\n    order.lines.push({\n      id: gidNum(row.id),\n      product_id: row.variant?.product?.id ? gidNum(row.variant.product.id) : null,\n      variant_id: row.variant?.id ? gidNum(row.variant.id) : null,\n      sku: String(row.sku || '').trim(),\n      quantity: Number(row.quantity),\n      unit_price: fromCents(unit),\n      discount_amount: fromCents(discount),\n    });\n  }\n  const list = [...orders.values()].map(({ subtotal_cents: s, discount_cents: d, ...o }) => ({\n    ...o, subtotal_price: fromCents(s), total_discounts: fromCents(d),\n  }));\n  return { orders: list, refundIds, testOrders };\n}\n\n/** Refund IDs to read, a few per request. */\nfunction refundRequests(refundIds, size = REFUNDS_PER_REQUEST) {\n  const out = [];\n  for (let i = 0; i < refundIds.length; i += size) {\n    out.push({ body: graphqlBody(REFUNDS_QUERY, { ids: refundIds.slice(i, i + size) }) });\n  }\n  return out;\n}\n\n/** Refund lines by order ID, from the replies to refundRequests(). */\nfunction readRefunds(replies) {\n  const byOrder = new Map();\n  for (const reply of replies) {\n    for (const refund of readGraphql(reply, 'Refunds').nodes || []) {\n      if (!refund) continue;\n      if (refund.refundLineItems?.pageInfo?.hasNextPage) {\n        throw new Error(`Refund ${refund.id} has more than 50 lines; the sync doesn't read those yet.`);\n      }\n      const orderId = gidNum(refund.order.id);\n      if (!byOrder.has(orderId)) byOrder.set(orderId, []);\n      for (const line of refund.refundLineItems?.nodes || []) {\n        if (!(Number(line.quantity) > 0)) continue;\n        byOrder.get(orderId).push({\n          id: gidNum(line.id),\n          order_line_id: gidNum(line.lineItem.id),\n          created_at: refund.createdAt,\n          quantity: Number(line.quantity),\n          amount: fromCents(shopCents(line.subtotalSet)),\n        });\n      }\n    }\n  }\n  return byOrder;\n}\n\n/** Orders with their refunds and the store currency, in batches for sync_orders. */\nfunction orderBatches(orders, refundsByOrder, currency, size = ORDERS_PER_BATCH) {\n  const full = orders.map((o) => ({ ...o, currency, refunds: refundsByOrder.get(o.id) || [] }));\n  const out = [];\n  for (let i = 0; i < full.length; i += size) out.push(full.slice(i, i + size));\n  return out;\n}\n\n/** One line for the run record and the Run now reply. */\nfunction syncSummary(detail) {\n  const n = (x) => Number(x || 0).toLocaleString('en-US');\n  const parts = [\n    `${n(detail.orders)} orders`,\n    `${n(detail.lines)} lines`,\n    `${n(detail.refund_lines)} refund lines`,\n    `${n(detail.variants)} variants`,\n  ];\n  if (detail.test_orders) parts.push(`${n(detail.test_orders)} test orders skipped`);\n  if (detail.removed_product_lines) parts.push(`${n(detail.removed_product_lines)} lines of removed products`);\n  return parts.join(', ');\n}\n\nif (typeof module !== 'undefined' && module.exports) {\n  module.exports = {\n    SHOPIFY_API_VERSION, BULK_MAX_CHECKS, REFUNDS_PER_REQUEST, ORDERS_PER_BATCH,\n    SHOP_QUERY, BULK_RUN_MUTATION, BULK_STATUS_QUERY, CATALOG_EXPORT, REFUNDS_QUERY,\n    ordersExport, graphqlBody, gidNum, readGraphql, readShop, readBulkStart, readBulkStatus, parseJsonl,\n    catalogRows, readOrders, refundRequests, readRefunds, orderBatches, syncSummary,\n  };\n}\n\n// Totals for the run record (sync_orders keeps adding them up as well).\n// No orders changed since the last sync: nothing was downloaded or saved.\nconst batches = $('Build order batches').isExecuted ? $('Build order batches').first().json : {};\nconst saved = $('Save orders').isExecuted ? $('Save orders').all().map((i) => i.json) : [];\nconst sum = (k) => saved.reduce((s, r) => s + Number(r[k] || 0), 0);\nreturn [{ json: { detail: { batches: saved.length, test_orders: batches.test_orders || 0, orders_saved: sum('orders') } } }];"
+      }
+    },
+    {
+      "id": "4dec415e-1367-56ed-a66d-5f7a9427ab38",
+      "name": "Finish sync",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        5520,
+        540
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').first().json.supabase_url }}/rest/v1/rpc/sync_finish",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "supabaseApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Profile",
+              "value": "={{ $('Config').first().json.schema }}"
+            },
+            {
+              "name": "Accept-Profile",
+              "value": "={{ $('Config').first().json.schema }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ p_run_id: $('Start sync').first().json.run_id, p_status: 'ok', p_detail: $json.detail || {} }) }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Every hour": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "Get token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get token": {
+      "main": [
+        [
+          {
+            "node": "Read shop",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read shop": {
+      "main": [
+        [
+          {
+            "node": "Shop details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shop details": {
+      "main": [
+        [
+          {
+            "node": "Start sync",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start sync": {
+      "main": [
+        [
+          {
+            "node": "Due?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Due?": {
+      "main": [
+        [
+          {
+            "node": "Start catalog export",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Start catalog export": {
+      "main": [
+        [
+          {
+            "node": "Catalog export started",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Catalog export started": {
+      "main": [
+        [
+          {
+            "node": "Wait for catalog",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait for catalog": {
+      "main": [
+        [
+          {
+            "node": "Check catalog export",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check catalog export": {
+      "main": [
+        [
+          {
+            "node": "Catalog status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Catalog status": {
+      "main": [
+        [
+          {
+            "node": "Catalog still running?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Catalog still running?": {
+      "main": [
+        [
+          {
+            "node": "Wait for catalog",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Download catalog",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download catalog": {
+      "main": [
+        [
+          {
+            "node": "Read catalog",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read catalog": {
+      "main": [
+        [
+          {
+            "node": "Save catalog",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save catalog": {
+      "main": [
+        [
+          {
+            "node": "Build orders export",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build orders export": {
+      "main": [
+        [
+          {
+            "node": "Start orders export",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start orders export": {
+      "main": [
+        [
+          {
+            "node": "Orders export started",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Orders export started": {
+      "main": [
+        [
+          {
+            "node": "Wait for orders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait for orders": {
+      "main": [
+        [
+          {
+            "node": "Check orders export",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check orders export": {
+      "main": [
+        [
+          {
+            "node": "Orders status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Orders status": {
+      "main": [
+        [
+          {
+            "node": "Orders still running?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Orders still running?": {
+      "main": [
+        [
+          {
+            "node": "Wait for orders",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Orders to download?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Orders to download?": {
+      "main": [
+        [
+          {
+            "node": "Download orders",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sum up",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download orders": {
+      "main": [
+        [
+          {
+            "node": "Read orders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read orders": {
+      "main": [
+        [
+          {
+            "node": "Refunds to read?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Refunds to read?": {
+      "main": [
+        [
+          {
+            "node": "Read refunds",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build order batches",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read refunds": {
+      "main": [
+        [
+          {
+            "node": "Build order batches",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build order batches": {
+      "main": [
+        [
+          {
+            "node": "Orders to save?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Orders to save?": {
+      "main": [
+        [
+          {
+            "node": "Save orders",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sum up",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save orders": {
+      "main": [
+        [
+          {
+            "node": "Sum up",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sum up": {
+      "main": [
+        [
+          {
+            "node": "Finish sync",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
