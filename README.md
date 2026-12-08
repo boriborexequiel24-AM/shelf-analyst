@@ -34,6 +34,8 @@ The full sample emails are in [`docs/samples/`](docs/samples), written by the re
 
 See it live at **[shelf-analyst.vercel.app](https://shelf-analyst.vercel.app)**, running on the Halden Skin demo data.
 
+[![The dashboard overview: six key figures against the previous 30 days, each with a sparkline, and daily net sales against the period before](docs/images/dashboard.png)](https://shelf-analyst.vercel.app)
+
 A Next.js app in `dashboard/` that draws what the SQL returns and does no math of its own, so a number on a chart is the same number as in the email and in Slack.
 
 - **Overview:** net sales, orders, average order, margin, returning customers and discount rate against the period before, each with its trend, and the charts behind them.
