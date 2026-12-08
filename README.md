@@ -6,6 +6,8 @@ The rule behind all of it: **code computes, AI explains.** Every number comes fr
 
 This repo runs on a fictional skincare brand, **Halden Skin**, with a year of generated sales that has real stories planted in it. The Shopify sync is proven on a real Shopify development store, where its totals match Shopify's own reports to the cent.
 
+**Live demo dashboard: [shelf-analyst.vercel.app](https://shelf-analyst.vercel.app)** (demo data, updated every night)
+
 ![A weekly report email: headline, what happened, why, what to do, the numbers and two charts](docs/images/weekly-report.png)
 
 ## What the owner gets
@@ -29,6 +31,8 @@ This repo runs on a fictional skincare brand, **Halden Skin**, with a year of ge
 The full sample emails are in [`docs/samples/`](docs/samples), written by the real model from the demo data (`npm run samples`).
 
 ## The dashboard
+
+See it live at **[shelf-analyst.vercel.app](https://shelf-analyst.vercel.app)**, running on the Halden Skin demo data.
 
 A Next.js app in `dashboard/` that draws what the SQL returns and does no math of its own, so a number on a chart is the same number as in the email and in Slack.
 
