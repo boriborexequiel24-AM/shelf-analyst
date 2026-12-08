@@ -1,7 +1,6 @@
 # Shelf Analyst
 
 AI analyst for Shopify stores, built as a productized n8n template. Portfolio project, client-ready.
-Folder is still named `DTC Workflow`; rename to `Shelf Analyst` once the project is done.
 
 ## What it does (v1)
 1. Ingest: nightly Shopify to Supabase sync (plus a demo-only top-up that adds one synthetic day)
