@@ -16,6 +16,7 @@ This repo runs on a fictional skincare brand, **Halden Skin**, with a year of ge
 | **Weekly report** | Monday 8:00 | Email | KPIs vs last week and the 4-week average, sales by day, a 12-week trend, top and rising/falling products, launches, what new customers bought first, discount codes, stock. Up to three suggested actions, each one picked by code from what the data supports. |
 | **Watchlist alerts** | Every morning (6:00) | Slack | Out of stock, low stock (days of cover), and sales spikes or drops vs the product's usual for that weekday. Each alert is posted once, with **Snooze 7 days** and **Mark handled** buttons. |
 | **Slack questions** | Any time | Slack | Ask in a DM or mention the bot. Answers in the thread, remembers the thread, and only uses numbers from eight fixed metric tools. |
+| **Dashboard** | Any time | Web | The same numbers as charts: sales vs the period before, every product with its trend and stock, days of cover, new and returning customers, discount codes, and every report that went out. |
 | **Health** | Hourly, and on any failure | Slack | A workflow crashed, the data is late, or a report gave up. Reports never go out with old numbers; they wait, and Slack says what is waiting. |
 
 <table>
@@ -26,6 +27,18 @@ This repo runs on a fictional skincare brand, **Halden Skin**, with a year of ge
 </table>
 
 The full sample emails are in [`docs/samples/`](docs/samples), written by the real model from the demo data (`npm run samples`).
+
+## The dashboard
+
+A Next.js app in `dashboard/` that draws what the SQL returns and does no math of its own, so a number on a chart is the same number as in the email and in Slack.
+
+- **Overview:** net sales, orders, average order, margin, returning customers and discount rate against the period before, each with its trend, and the charts behind them.
+- **Products:** every product with its sales, change, margin, a sparkline and its stock; the biggest risers and fallers; a page per product with its sales, units and stock over time.
+- **Stock:** days of cover for every product against the low stock limit, and every stockout in the last 90 days to a year.
+- **Customers and discounts:** new and returning customers over time, what new customers bought first, and what each discount code cost.
+- **Reports:** the daily pulse and weekly write-ups as they were sent.
+
+Periods match the Slack answers (last 7, 30 or 90 days, this month, last month, or any range), every page says which day the data runs through, and every chart has a tooltip, keyboard reading and a table view. It follows the device's light or dark mode and works on a phone. The database key stays on the server; a client deployment sits behind a password.
 
 ## How it fits together
 
@@ -81,8 +94,9 @@ About $0.0004 per daily pulse, $0.015 per weekly report and $0.002 to $0.003 per
 - `n8n/lib/` : the logic inside the workflows (facts, prompts, number checks, emails, Slack messages, Shopify parsing)
 - `n8n/workflows/` : the eight workflows as n8n JSON, with placeholders instead of private values
 - `scripts/` : build and deploy the workflows, set up the config Sheet, load the demo data, sync checks, prompt evaluations
+- `dashboard/` : the dashboard (Next.js), reading the `dashboard_*` SQL functions
 - `generator/` : the Halden Skin data generator and its ground truth
-- `tests/` : 195 tests, run with `npm test`
+- `tests/` : 209 tests, run with `npm test`
 - `slack/app-manifest.json` : the Slack app
 - `docs/` : sample emails and images
 
@@ -92,12 +106,13 @@ About $0.0004 per daily pulse, $0.015 per weekly report and $0.002 to $0.003 per
 2. Fill in `.env` from `.env.example`: Supabase, n8n, OpenAI, the Slack app, the Shopify app, and `SHELF_DEMO=off` for a real store.
 3. `npm run setup-sheet` creates the config Sheet, `npm run deploy` builds the workflows and switches them on.
 4. Run the Shopify sync once, then `npm run check-sync` to compare it with Shopify's own numbers.
+5. Deploy `dashboard/` on Vercel with the variables in `dashboard/.env.example` (a password for a real store).
 
 ## Testing
 
 `npm test` loads the schema and a full year of demo data into an in-process Postgres (PGlite) and checks:
 
-- every metric against totals computed separately by the generator
+- every metric against totals computed separately by the generator, and every dashboard chart point against the same totals
 - the planted stories (for example, the cleanser stockout is the only one ever)
 - report claims, holds and retries, alert lifecycles, snooze and handled buttons
 - the AI number check, the fallbacks, and every Slack question tool

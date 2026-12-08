@@ -11,3 +11,6 @@ private/
 
 .DS_Store
 Thumbs.db
+
+# Local editor and preview settings
+.claude/

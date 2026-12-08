@@ -114,6 +114,8 @@ describe('daily pulse workflow, end to end (Code nodes as built)', () => {
     assert.equal(r.email.can_send, true);
     assert.equal(r.email.detail.recipients, 1);
     assert.ok(r.email.detail.ai_cost_usd > 0);
+    assert.equal(r.email.detail.summary.headline, r.check.summary.headline, 'kept for the dashboard archive');
+    assert.equal(r.email.detail.data_through, '2026-12-06');
 
     const mime = decodeRaw(r.email.send.raw);
     assert.ok(mime.startsWith('To: owner@example.com'));
@@ -132,6 +134,7 @@ describe('daily pulse workflow, end to end (Code nodes as built)', () => {
     assert.equal(r.check.fallback_reason, 'numbers_not_in_data');
     assert.deepEqual(r.check.unknown_numbers, [98765, 512]);
     assert.equal(r.email.detail.summary_source, 'fallback');
+    assert.ok(!JSON.stringify(r.email.detail.summary).includes('98,765'), 'the archive keeps what was sent');
   });
 
   test('a failed AI call still sends, with the code-written summary', async () => {

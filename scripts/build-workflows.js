@@ -190,6 +190,8 @@ return [{ json: {
   detail: {
     subject: email.subject, recipients: to.length, summary_source: s.source, fallback_reason: s.fallback_reason,
     unknown_numbers: s.unknown_numbers, model: s.model, ai_cost_usd: s.ai_cost_usd, settings_warnings: d.warnings,
+    // What the email said, for the dashboard's report archive.
+    summary: s.summary, data_through: d.clock.data_through,
   },
 } }];`;
 }
