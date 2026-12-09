@@ -29,7 +29,7 @@ export function Nav() {
   const qs = keep.toString();
 
   return (
-    <nav aria-label="Views" className="scroll-x no-bar -mx-4 px-4 sm:mx-0 sm:px-0">
+    <nav aria-label="Views" className="scroll-x no-bar -mx-4 min-w-0 px-4 sm:mx-0 sm:px-0">
       <ul className="flex gap-1 whitespace-nowrap">
         {LINKS.map((l) => {
           const active = l.href === "/" ? path === "/" : path.startsWith(l.href);

@@ -1,7 +1,8 @@
 @import "tailwindcss";
 
 /* Shelf Analyst: navy (#14213d) leads, cream (#f4ede0) is the ground, coral (#ff6b5b)
-   marks small controls and the current state. Light and dark follow the device.
+   marks small controls and the current state. Light and dark follow the device until the
+   owner picks one with the toggle (data-theme on <html>, set before paint in layout.tsx).
    Chart pair (data-1 / data-2) checked with the dataviz validator in both modes:
    navy itself is too dark to read as a data color, so charts use a lifted navy blue. */
 :root {
@@ -33,34 +34,32 @@
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --page: #0c1527;
-    --sheet: #14213d;
-    --sheet-2: #1a2947;
-    --ink: #f4ede0;
-    --ink-2: #a9b0bf;
-    --line: #26355a;
-    --axis: #3a4a72;
-    --brand: #f4ede0;
-    --brand-ink: #14213d;
-    --brand-wash: #22325a;
-    --accent: #ff6b5b;
-    --accent-hover: #ff8070;
-    --accent-ink: #14213d;
-    --bar: #101b33;
-    --bar-ink: #f4ede0;
-    --bar-ink-2: #a9b0bf;
-    --bar-hover: #1a2947;
-    --bar-line: #26355a;
-    --data-1: #6b95e0;
-    --data-2: #e8604f;
-    --data-prev: #56637f;
-    --up: #5cc98a;
-    --down: #ff7f8f;
-    --down-wash: #3a1f2c;
-  }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0c1527;
+  --sheet: #14213d;
+  --sheet-2: #1a2947;
+  --ink: #f4ede0;
+  --ink-2: #a9b0bf;
+  --line: #26355a;
+  --axis: #3a4a72;
+  --brand: #f4ede0;
+  --brand-ink: #14213d;
+  --brand-wash: #22325a;
+  --accent: #ff6b5b;
+  --accent-hover: #ff8070;
+  --accent-ink: #14213d;
+  --bar: #101b33;
+  --bar-ink: #f4ede0;
+  --bar-ink-2: #a9b0bf;
+  --bar-hover: #1a2947;
+  --bar-line: #26355a;
+  --data-1: #6b95e0;
+  --data-2: #e8604f;
+  --data-prev: #56637f;
+  --up: #5cc98a;
+  --down: #ff7f8f;
+  --down-wash: #3a1f2c;
 }
 
 @theme inline {
@@ -183,4 +182,8 @@ main {
 /* On the navy bar a navy focus ring would vanish: coral there. */
 .bar :focus-visible {
   outline-color: var(--accent);
+}
+/* The tabs scroll sideways on a phone, which clips anything drawn outside them: ring inside. */
+.bar nav :focus-visible {
+  outline-offset: -2px;
 }

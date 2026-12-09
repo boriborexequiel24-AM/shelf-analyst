@@ -3,6 +3,8 @@ import { AppLink as Link } from "@/components/AppLink";
 import { Suspense } from "react";
 import { Nav } from "@/components/Nav";
 import { PendingFrame } from "@/components/Pending";
+import { ThemeToggle } from "@/components/ThemeToggle";
+import { THEME_KEY } from "@/lib/theme";
 import { isDemo } from "@/lib/data";
 import "./globals.css";
 
@@ -21,10 +23,17 @@ export const viewport: Viewport = {
   ],
 };
 
+// Runs before the first paint: the owner's saved pick, else the device's setting
+// (followed live while there is no pick). No flash of the wrong theme.
+const themeScript = `(function(){try{var k=${JSON.stringify(THEME_KEY)},m=matchMedia("(prefers-color-scheme: dark)"),r=document.documentElement;function a(){r.dataset.theme=localStorage.getItem(k)||(m.matches?"dark":"light")}a();m.addEventListener("change",a)}catch(e){}})()`;
+
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   const demo = isDemo();
   return (
-    <html lang="en">
+    <html lang="en" suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: themeScript }} />
+      </head>
       <body className="min-h-dvh antialiased">
         <a
           href="#main"
@@ -35,13 +44,19 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <PendingFrame>
           <header className="bar border-b border-bar-line bg-bar">
             <div className="mx-auto flex max-w-6xl flex-col gap-1 px-4 py-2 sm:flex-row sm:items-center sm:justify-between sm:gap-6 sm:px-6">
-              <Link href="/" className="flex h-11 items-center gap-2 text-[15px] font-semibold tracking-[-0.01em] text-bar-ink">
-                <Mark />
-                Shelf Analyst
-              </Link>
-              <Suspense>
-                <Nav />
-              </Suspense>
+              <div className="flex items-center justify-between">
+                <Link href="/" className="flex h-11 items-center gap-2 text-[15px] font-semibold tracking-[-0.01em] text-bar-ink">
+                  <Mark />
+                  Shelf Analyst
+                </Link>
+                <ThemeToggle className="-mr-2 inline-flex sm:hidden" />
+              </div>
+              <div className="flex min-w-0 items-center gap-2">
+                <Suspense>
+                  <Nav />
+                </Suspense>
+                <ThemeToggle className="hidden sm:inline-flex" />
+              </div>
             </div>
           </header>
           <main id="main" className="mx-auto max-w-6xl px-4 pb-16 pt-6 sm:px-6 sm:pt-8">

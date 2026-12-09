@@ -171,7 +171,7 @@ It is dense but calm: an owner should get the answer in under a minute on a phon
 - Off-white sheets with a 1px hairline on cream; no shadows.
 - Charts use their own validated pair (a lifted navy blue and a deeper coral); a deeper red is kept for drops and stock warnings.
 - System sans with tabular figures wherever numbers line up.
-- Light and dark follow the device; dark is navy and cream reversed and stepped, not an inversion.
+- Light and dark follow the device until the owner flips the toggle in the top bar (the pick is remembered); dark is navy and cream reversed and stepped, not an inversion.
 
 ## Colors
 

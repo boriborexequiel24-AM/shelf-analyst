@@ -44,7 +44,7 @@ A Next.js app in `dashboard/` that draws what the SQL returns and does no math o
 - **Customers and discounts:** new and returning customers over time, what new customers bought first, and what each discount code cost.
 - **Reports:** the daily pulse and weekly write-ups as they were sent.
 
-Periods match the Slack answers (last 7, 30 or 90 days, this month, last month, or any range), every page says which day the data runs through, and every chart has a tooltip, keyboard reading and a table view. It follows the device's light or dark mode and works on a phone. The database key stays on the server; a client deployment sits behind a password.
+Periods match the Slack answers (last 7, 30 or 90 days, this month, last month, or any range), every page says which day the data runs through, and every chart has a tooltip, keyboard reading and a table view. It follows the device's light or dark mode, has a toggle to switch, and works on a phone. The database key stays on the server; a client deployment sits behind a password.
 
 ## How it fits together
 
