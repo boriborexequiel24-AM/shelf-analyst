@@ -1,4 +1,4 @@
-import Link from "next/link";
+import { AppLink as Link } from "@/components/AppLink";
 import { ArrowDownRight, ArrowUpRight, ChevronDown } from "lucide-react";
 import { PeriodBar } from "@/components/PeriodBar";
 import { PageHead, Problem, Sheet, Sparkline, Statement, StockChip } from "@/components/ui";

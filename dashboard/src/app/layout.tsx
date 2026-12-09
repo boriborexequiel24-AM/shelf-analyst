@@ -1,5 +1,5 @@
 import type { Metadata, Viewport } from "next";
-import Link from "next/link";
+import { AppLink as Link } from "@/components/AppLink";
 import { Suspense } from "react";
 import { Nav } from "@/components/Nav";
 import { PendingFrame } from "@/components/Pending";
@@ -32,28 +32,28 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         >
           Skip to content
         </a>
-        <header className="bar border-b border-bar-line bg-bar">
-          <div className="mx-auto flex max-w-6xl flex-col gap-1 px-4 py-2 sm:flex-row sm:items-center sm:justify-between sm:gap-6 sm:px-6">
-            <Link href="/" className="flex h-11 items-center gap-2 text-[15px] font-semibold tracking-[-0.01em] text-bar-ink">
-              <Mark />
-              Shelf Analyst
-            </Link>
-            <Suspense>
-              <Nav />
-            </Suspense>
-          </div>
-        </header>
         <PendingFrame>
+          <header className="bar border-b border-bar-line bg-bar">
+            <div className="mx-auto flex max-w-6xl flex-col gap-1 px-4 py-2 sm:flex-row sm:items-center sm:justify-between sm:gap-6 sm:px-6">
+              <Link href="/" className="flex h-11 items-center gap-2 text-[15px] font-semibold tracking-[-0.01em] text-bar-ink">
+                <Mark />
+                Shelf Analyst
+              </Link>
+              <Suspense>
+                <Nav />
+              </Suspense>
+            </div>
+          </header>
           <main id="main" className="mx-auto max-w-6xl px-4 pb-16 pt-6 sm:px-6 sm:pt-8">
             {children}
           </main>
+          <footer className="mx-auto max-w-6xl px-4 pb-10 text-[13px] text-ink-2 sm:px-6">
+            {demo
+              ? "Demo store: a fictional brand, every order synthetic. "
+              : ""}
+            Every number comes from the same SQL as the emails and Slack answers.
+          </footer>
         </PendingFrame>
-        <footer className="mx-auto max-w-6xl px-4 pb-10 text-[13px] text-ink-2 sm:px-6">
-          {demo
-            ? "Demo store: a fictional brand, every order synthetic. "
-            : ""}
-          Every number comes from the same SQL as the emails and Slack answers.
-        </footer>
       </body>
     </html>
   );

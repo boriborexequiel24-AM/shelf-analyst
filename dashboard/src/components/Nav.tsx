@@ -1,6 +1,7 @@
 "use client";
 
-import Link from "next/link";
+import { AppLink as Link } from "./AppLink";
+import { usePendingTarget } from "./Pending";
 import { usePathname, useSearchParams } from "next/navigation";
 
 const LINKS = [
@@ -15,7 +16,10 @@ const LINKS = [
 const KEEP = ["period", "from", "to"];
 
 export function Nav() {
-  const path = usePathname();
+  // While a click loads, the underline already sits on the tab you picked.
+  const target = usePendingTarget();
+  const current = usePathname();
+  const path = target ?? current;
   const sp = useSearchParams();
   const keep = new URLSearchParams();
   for (const k of KEEP) {

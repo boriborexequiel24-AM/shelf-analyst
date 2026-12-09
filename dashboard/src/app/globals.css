@@ -130,12 +130,16 @@ body {
   transform: scale(0.97);
 }
 
-/* While a new period loads, the old render stays, dimmed (no skeleton, no jump). */
-[data-pending="true"] .refetch {
+/* While the next view loads, the old render stays, dimmed (no skeleton, no jump).
+   Same page: the charts dim. Another page: the whole view. The short delay keeps
+   a fast (cached) load from flickering. */
+[data-pending="true"] .refetch,
+[data-pending="page"] main {
   opacity: 0.55;
-  transition: opacity 150ms ease;
+  transition: opacity 150ms ease 90ms;
 }
-.refetch {
+.refetch,
+main {
   transition: opacity 150ms ease;
 }
 
@@ -146,7 +150,10 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .press,
   .tooltip,
-  .refetch {
+  .refetch,
+  main,
+  [data-pending] main,
+  [data-pending] .refetch {
     transition: none;
   }
   .press:active {

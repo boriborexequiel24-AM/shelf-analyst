@@ -1,4 +1,4 @@
-import Link from "next/link";
+import { AppLink as Link } from "@/components/AppLink";
 import { LineChart, StackedColumns } from "@/components/charts";
 import { PeriodBar } from "@/components/PeriodBar";
 import { KpiStrip, PageHead, Problem, Sheet, Statement } from "@/components/ui";

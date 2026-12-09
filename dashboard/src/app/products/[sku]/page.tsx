@@ -1,4 +1,4 @@
-import Link from "next/link";
+import { AppLink as Link } from "@/components/AppLink";
 import { ArrowLeft } from "lucide-react";
 import { LineChart } from "@/components/charts";
 import { PeriodBar } from "@/components/PeriodBar";

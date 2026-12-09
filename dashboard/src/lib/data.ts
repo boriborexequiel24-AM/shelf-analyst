@@ -1,5 +1,7 @@
 import "server-only";
 
+import { unstable_cache } from "next/cache";
+
 import type {
   CustomersData,
   OverviewData,
@@ -31,7 +33,7 @@ export function isDemo(): boolean {
 
 export class DataError extends Error {}
 
-async function rpc<T>(fn: string, args: Record<string, unknown>): Promise<T> {
+async function call<T>(fn: string, args: Record<string, unknown>): Promise<T> {
   const url = env("SUPABASE_URL").replace(/\/$/, "");
   const key = env("SUPABASE_SERVICE_ROLE_KEY");
   const res = await fetch(`${url}/rest/v1/rpc/${fn}`, {
@@ -58,6 +60,16 @@ async function rpc<T>(fn: string, args: Record<string, unknown>): Promise<T> {
   }
   return JSON.parse(text) as T;
 }
+
+// The numbers only change when the sync (or the demo top-up) runs, so each answer
+// is kept for 10 minutes and shared by every visitor. After that the stored answer
+// is still served at once while a fresh one is fetched in the background, so a
+// click never waits on the database unless nobody has asked that question yet.
+// Errors are never stored.
+const cachedCall = unstable_cache(call, ["shelf-dashboard", process.env.DASHBOARD_SCHEMA || "shelf"], {
+  revalidate: 600,
+});
+const rpc = <T,>(fn: string, args: Record<string, unknown>) => cachedCall(fn, args) as Promise<T>;
 
 const p = (q: PeriodQuery) => ({ p: q });
 

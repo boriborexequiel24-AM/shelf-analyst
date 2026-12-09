@@ -1,4 +1,4 @@
-import Link from "next/link";
+import { AppLink as Link } from "@/components/AppLink";
 import { CoverMeter, PageHead, Sheet, StockChip } from "@/components/ui";
 import { getStock } from "@/lib/data";
 import { addDays, count, longDate, rangeLabel } from "@/lib/format";
