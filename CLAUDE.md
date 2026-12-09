@@ -88,6 +88,7 @@ Phase 2 (not v1): Meta/Google ad performance, monthly/quarterly review.
 ## Dashboard (`dashboard/`, Next.js App Router + Tailwind 4, for Vercel)
 - Read-only views of the same numbers: Overview, Products (table and a page per SKU), Stock, Customers & discounts, Reports (the AI write-ups the pulse and weekly sent). Period presets (last 7/30/90 days, this month, last month, custom), compared with the previous period by the Slack Q&A rules; charts switch to weekly points past 92 days and monthly past 371. Every page shows the store, a Demo data tag on the demo, and "Data through".
 - Migration 010: `shelf.dashboard_*` functions (store, periods, series, kpis, overview, products, product, stock, customers, reports), all built on the existing metric SQL. Tests in `tests/dashboard.test.js` check them against the generator's ground truth.
+- Speed: Supabase's free plan runs this SQL about 6x slower than PGlite, against an 8 s statement limit. Migration 011 makes `store_tz`, `local_day` and `local_start` inlinable (no `set search_path`, table named in full: the only exceptions to that rule) and reads the history start as `local_day(min(created_at))`; same results, about half the time. `src/lib/data.ts` caches each answer for 10 minutes (`unstable_cache`, shared, served stale while it refreshes), and every in-app link goes through `AppLink` and the pending frame so a click dims the view at once.
 - The Reports page reads `report_runs.detail.summary` and `data_through`, which the pulse and weekly store since the 2026-12-08 redeploy; earlier runs have no summary and are left out.
 - Data is fetched on the server only (`src/lib/data.ts`, `server-only`) with the service key and `Content-Profile` from `DASHBOARD_SCHEMA`; the key never reaches the browser. A raised SQL error (P0001, for example an unknown SKU) is shown as a message, not a crash.
 - Access: the demo is public. A client sets `DASHBOARD_PASSWORD`; `src/middleware.ts` then sends everyone to `/login`, which sets an httpOnly HMAC cookie for 30 days. `DASHBOARD_DEMO=off` drops the demo tag and footer note; `DASHBOARD_LOW_STOCK_DAYS` (default 14) sets the low stock line.
@@ -125,7 +126,7 @@ Fictional brand **Halden Skin** (skincare, 25 SKUs). Seeded Node generator in `g
 - `SHELF_DEMO` in `.env`: on (default) for the demo; off for a client (no demo note in emails, deploy skips the demo top-up)
 - `npm run slack-manifest` writes the Slack app manifest with this n8n's URL to `data/generated/slack-app-manifest.json`
 - `.env` values came from the other projects (Real Work Systems): Supabase, n8n, OpenAI. Never print them.
-- Dashboard (in `dashboard/`): `npm install`, `npm run dev`, `npm run build`. Env from `dashboard/.env.example` into `dashboard/.env.local` (gitignored). `npm run dev-schema -- --only 010` writes migration 010 for `shelf_dev`
+- Dashboard (in `dashboard/`): `npm install`, `npm run dev`, `npm run build`. Env from `dashboard/.env.example` into `dashboard/.env.local` (gitignored). `npm run dev-schema -- --only 010` (or `011`) writes that migration for `shelf_dev`
 
 ## Build phases
 1. Schema + generator + ground-truth tests (done 2026-12-07: migrations run in the shared project, `shelf` exposed in the Data API, demo data loaded and checked, anon key refused on `shelf`)
